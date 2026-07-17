@@ -1,5 +1,7 @@
 # Task Prompt Index
 
+执行前先阅读：[RUNBOOK.md](RUNBOOK.md)。它包含每个任务的准备、开启对话、检查、提交、合并和同步步骤。
+
 Each file below is a copy-ready prompt for one bounded implementation task.
 Open the matching worktree, start a separate conversation, paste the prompt,
 and let the agent read the repository documents before editing.
