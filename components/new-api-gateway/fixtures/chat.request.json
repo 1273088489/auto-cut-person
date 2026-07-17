@@ -1,0 +1,7 @@
+{
+  "model": "agnes-2.0-flash",
+  "messages": [
+    {"role": "user", "content": "Write a short shop promotion."}
+  ],
+  "stream": false
+}

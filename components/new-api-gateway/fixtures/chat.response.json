@@ -1,0 +1,6 @@
+{
+  "id": "chat-fixture-001",
+  "choices": [
+    {"index": 0, "message": {"role": "assistant", "content": "A concise promotional script."}, "finish_reason": "stop"}
+  ]
+}

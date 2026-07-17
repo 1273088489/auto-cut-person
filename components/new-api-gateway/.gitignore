@@ -1,0 +1,8 @@
+# Local credentials and runtime configuration.
+.env
+.env.*
+!.env.example
+
+# Python test and bytecode output.
+__pycache__/
+*.py[cod]

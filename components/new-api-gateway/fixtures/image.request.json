@@ -1,0 +1,5 @@
+{
+  "model": "agnes-image-2.0-flash",
+  "prompt": "A bright storefront product scene",
+  "extra_body": {"response_format": "url"}
+}
