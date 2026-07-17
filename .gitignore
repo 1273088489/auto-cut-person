@@ -1,0 +1,16 @@
+# OS and editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Build and cache output
+dist/
+build/
+.cache/
+coverage/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
