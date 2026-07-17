@@ -1,0 +1,13 @@
+{
+  "request_id": "req_demo_image_001",
+  "workspace_id": "ws_demo_001",
+  "idempotency_key": "idem_demo_image_001",
+  "provider": "agnes",
+  "model": "agnes-image-2.0-flash",
+  "kind": "image",
+  "prompt": "Editorial product photo of a fresh sourdough loaf on a clean counter",
+  "negative_prompt": "watermark, text, distorted objects",
+  "size": "1024x1024",
+  "count": 1,
+  "options": { "style": "natural", "quality": "standard" }
+}

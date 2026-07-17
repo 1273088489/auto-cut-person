@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.auto-cut.invalid/schemas/v1/task-state.schema.json",
+  "title": "Normalized generation task state",
+  "type": "string",
+  "enum": ["queued", "in_progress", "succeeded", "failed", "cancelled", "expired"],
+  "x-state-machine": {
+    "initial": "queued",
+    "terminal": ["succeeded", "failed", "cancelled", "expired"],
+    "transitions": {
+      "queued": ["in_progress", "failed", "cancelled", "expired"],
+      "in_progress": ["succeeded", "failed", "cancelled", "expired"],
+      "succeeded": [],
+      "failed": [],
+      "cancelled": [],
+      "expired": []
+    }
+  }
+}

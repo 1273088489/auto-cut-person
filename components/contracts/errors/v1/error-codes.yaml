@@ -1,0 +1,51 @@
+version: 1.0.0
+description: Normalized error codes; provider messages and raw payloads are never exposed.
+codes:
+  INVALID_REQUEST:
+    retryable: false
+    http_status: 400
+    owner: caller
+  UNSUPPORTED_CAPABILITY:
+    retryable: false
+    http_status: 422
+    owner: gateway
+  AUTHENTICATION_FAILED:
+    retryable: false
+    http_status: 401
+    owner: gateway
+  PERMISSION_DENIED:
+    retryable: false
+    http_status: 403
+    owner: control-plane
+  RATE_LIMITED:
+    retryable: true
+    http_status: 429
+    owner: gateway
+  PROVIDER_TIMEOUT:
+    retryable: true
+    http_status: 504
+    owner: media-worker
+  PROVIDER_UNAVAILABLE:
+    retryable: true
+    http_status: 503
+    owner: gateway
+  PROVIDER_REJECTED:
+    retryable: false
+    http_status: 502
+    owner: gateway
+  JOB_NOT_FOUND:
+    retryable: false
+    http_status: 404
+    owner: control-plane
+  JOB_NOT_CANCELLABLE:
+    retryable: false
+    http_status: 409
+    owner: media-worker
+  OUTPUT_VALIDATION_FAILED:
+    retryable: false
+    http_status: 502
+    owner: media-worker
+  INTERNAL_ERROR:
+    retryable: false
+    http_status: 500
+    owner: component

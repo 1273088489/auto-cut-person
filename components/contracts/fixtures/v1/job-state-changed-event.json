@@ -1,0 +1,11 @@
+{
+  "event_id": "evt_demo_video_001",
+  "event_type": "generation.job.state_changed",
+  "schema_version": "1.0",
+  "occurred_at": "2026-01-15T09:02:20Z",
+  "producer": "media-worker",
+  "workspace_id": "ws_demo_001",
+  "subject": { "type": "generation_job", "id": "job_demo_video_001" },
+  "idempotency_key": "idem_demo_video_001",
+  "data": { "previous_state": "queued", "state": "in_progress", "attempt": 1 }
+}
