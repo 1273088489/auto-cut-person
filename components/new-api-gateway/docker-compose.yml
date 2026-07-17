@@ -1,0 +1,37 @@
+services:
+  new-api-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: newapi
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${NEW_API_DB_PASSWORD:?NEW_API_DB_PASSWORD must be set in .env}
+    volumes:
+      - new-api-db-data:/var/lib/postgresql/data
+    networks:
+      - gateway-internal
+    restart: unless-stopped
+
+  new-api:
+    image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4}
+    depends_on:
+      - new-api-db
+    environment:
+      # Names are kept explicit so deployment review can map them to the
+      # selected New API release without putting secrets in this repository.
+      SQL_DSN: postgres://newapi:${NEW_API_DB_PASSWORD}@new-api-db:5432/newapi
+      SESSION_SECRET: ${NEW_API_SESSION_SECRET:?NEW_API_SESSION_SECRET must be set in .env}
+      AGNES_API_BASE_URL: ${AGNES_API_BASE_URL:?AGNES_API_BASE_URL must be set in .env}
+      AGNES_API_KEY: ${AGNES_API_KEY:?AGNES_API_KEY must be set in .env}
+    ports:
+      - "127.0.0.1:${NEW_API_PORT:-3000}:3000"
+    networks:
+      - gateway-internal
+    restart: unless-stopped
+
+networks:
+  gateway-internal:
+    name: auto-cut-new-api-internal
+    internal: true
+
+volumes:
+  new-api-db-data:
