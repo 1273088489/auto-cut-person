@@ -1,0 +1,231 @@
+openapi: 3.1.0
+info:
+  title: AUTO-cut Provider Contracts
+  version: 1.0.0
+  description: >-
+    Normalized internal contract for asynchronous Agnes LLM, image, and video
+    generation. Provider-specific request and response fields are intentionally
+    excluded from this interface.
+  license:
+    name: Internal use only
+servers:
+  - url: https://contracts.auto-cut.invalid
+    description: Synthetic contract server; no live provider endpoint
+tags:
+  - name: generation
+    description: Submit, inspect, and cancel normalized provider jobs
+paths:
+  /v1/generations:
+    post:
+      operationId: submitGeneration
+      tags: [generation]
+      summary: Submit a normalized generation request
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '../../schemas/v1/generation.schema.json#/$defs/LlmGenerationRequest'
+                - $ref: '../../schemas/v1/generation.schema.json#/$defs/ImageGenerationRequest'
+                - $ref: '../../schemas/v1/generation.schema.json#/$defs/VideoGenerationRequest'
+              discriminator:
+                propertyName: kind
+                mapping:
+                  llm: '../../schemas/v1/generation.schema.json#/$defs/LlmGenerationRequest'
+                  image: '../../schemas/v1/generation.schema.json#/$defs/ImageGenerationRequest'
+                  video: '../../schemas/v1/generation.schema.json#/$defs/VideoGenerationRequest'
+      responses:
+        '202':
+          description: Job accepted for asynchronous processing
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/generation.schema.json#/$defs/SubmitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnsupportedCapability'
+        '409':
+          description: Idempotency key is already associated with another request
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+        '504':
+          $ref: '#/components/responses/ProviderTimeout'
+        '502':
+          $ref: '#/components/responses/ProviderRejected'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/generations/{jobId}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: getGeneration
+      tags: [generation]
+      summary: Read normalized job state and result
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current normalized job
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/generation.schema.json#/$defs/GenerationJob'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Job does not exist in the caller workspace
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+        '502':
+          $ref: '#/components/responses/OutputValidationFailed'
+  /v1/generations/{jobId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: cancelGeneration
+      tags: [generation]
+      summary: Request cancellation of a queued or running job
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Cancellation accepted; a state_changed event will follow
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/generation.schema.json#/$defs/GenerationJob'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Job does not exist in the caller workspace
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+        '409':
+          description: Job is already terminal and cannot be cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Stable caller key for safe retries; never a provider credential.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 256
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  responses:
+    BadRequest:
+      description: Request failed normalized validation
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    Unauthorized:
+      description: Caller authentication is missing or invalid
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    Forbidden:
+      description: Caller is authenticated but lacks workspace access
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    UnsupportedCapability:
+      description: Provider declaration does not support the requested operation
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    RateLimited:
+      description: Request is temporarily rate limited
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    InternalError:
+      description: Unexpected internal failure with no provider payload leaked
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    ProviderUnavailable:
+      description: Provider is unavailable and the job may be retried
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    ProviderTimeout:
+      description: Provider deadline elapsed and the job may be retried
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    ProviderRejected:
+      description: Provider rejected the normalized request
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+    OutputValidationFailed:
+      description: Provider output failed normalized validation
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse'
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+x-contract-rules:
+  state-machine:
+    initial: queued
+    transitions:
+      queued: [in_progress, cancelled, failed, expired]
+      in_progress: [succeeded, failed, cancelled, expired]
+      succeeded: []
+      failed: []
+      cancelled: []
+      expired: []
+  sensitive-fields:
+    - provider_credentials
+    - raw_provider_response
+    - signed_provider_url

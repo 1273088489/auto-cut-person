@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.auto-cut.invalid/schemas/v1/error.schema.json",
+  "title": "Normalized error response",
+  "type": "object",
+  "$defs": {
+    "Error": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": ["INVALID_REQUEST", "UNSUPPORTED_CAPABILITY", "AUTHENTICATION_FAILED", "PERMISSION_DENIED", "RATE_LIMITED", "PROVIDER_TIMEOUT", "PROVIDER_UNAVAILABLE", "PROVIDER_REJECTED", "JOB_NOT_FOUND", "JOB_NOT_CANCELLABLE", "OUTPUT_VALIDATION_FAILED", "INTERNAL_ERROR"]
+        },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "retryable": { "type": "boolean" },
+        "retry_after_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "request_id": { "type": "string", "maxLength": 128 },
+        "details": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean"] }, "maxProperties": 20 }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object", "additionalProperties": false, "required": ["error"],
+      "properties": { "error": { "$ref": "#/$defs/Error" } }
+    }
+  }
+}

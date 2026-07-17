@@ -1,0 +1,15 @@
+{
+  "request_id": "req_demo_video_001",
+  "workspace_id": "ws_demo_001",
+  "idempotency_key": "idem_demo_video_001",
+  "provider": "agnes",
+  "model": "agnes-video-v2",
+  "kind": "video",
+  "prompt": "Slow camera move across a warm bakery counter with morning light",
+  "duration_seconds": 5,
+  "aspect_ratio": "9:16",
+  "inputs": [
+    { "asset_id": "asset_demo_image_001", "role": "reference_image", "mime_type": "image/png" }
+  ],
+  "options": { "fps": 24, "seed": 7 }
+}

@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.auto-cut.invalid/schemas/v1/generation.schema.json",
+  "title": "Normalized generation contracts",
+  "type": "object",
+  "$defs": {
+    "Id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "Timestamp": { "type": "string", "format": "date-time" },
+    "Kind": { "type": "string", "enum": ["llm", "image", "video"] },
+    "Provider": { "type": "string", "enum": ["agnes"] },
+    "TaskState": { "type": "string", "enum": ["queued", "in_progress", "succeeded", "failed", "cancelled", "expired"] },
+    "ChatMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "content"],
+      "properties": {
+        "role": { "type": "string", "enum": ["system", "user", "assistant", "tool"] },
+        "content": {
+          "oneOf": [
+            { "type": "string", "minLength": 1, "maxLength": 100000 },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": { "$ref": "#/$defs/ChatContentPart" }
+            }
+          ]
+        },
+        "name": { "type": "string", "maxLength": 128 }
+      }
+    },
+    "ChatContentPart": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "text" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 100000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "asset_id", "mime_type"],
+          "properties": {
+            "type": { "const": "image" },
+            "asset_id": { "$ref": "#/$defs/Id" },
+            "mime_type": { "type": "string", "pattern": "^image/[a-z0-9.+-]+$" }
+          }
+        }
+      ]
+    },
+    "StructuredOutputSchema": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["object", "array", "string", "number", "integer", "boolean"] },
+        "title": { "type": "string", "maxLength": 256 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "properties": { "type": "object", "additionalProperties": true, "maxProperties": 100 },
+        "required": { "type": "array", "items": { "type": "string", "maxLength": 128 }, "maxItems": 100, "uniqueItems": true },
+        "items": { "type": "object", "additionalProperties": true },
+        "additionalProperties": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "MediaInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_id", "role"],
+      "properties": {
+        "asset_id": { "$ref": "#/$defs/Id" },
+        "role": { "type": "string", "enum": ["reference_image", "first_frame", "last_frame"] },
+        "mime_type": { "type": "string", "pattern": "^[a-z]+/[a-z0-9.+-]+$" }
+      }
+    },
+    "BaseRequest": {
+      "type": "object",
+      "required": ["request_id", "workspace_id", "idempotency_key", "provider", "model"],
+      "properties": {
+        "request_id": { "$ref": "#/$defs/Id" },
+        "workspace_id": { "$ref": "#/$defs/Id" },
+        "idempotency_key": { "type": "string", "minLength": 8, "maxLength": 256 },
+        "provider": { "$ref": "#/$defs/Provider" },
+        "model": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "client_metadata": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 256 }, "maxProperties": 20 }
+      }
+    },
+    "LlmGenerationRequest": {
+      "allOf": [
+        { "$ref": "#/$defs/BaseRequest" },
+        {
+          "type": "object",
+          "required": ["kind", "messages"],
+          "properties": {
+            "kind": { "const": "llm" },
+            "messages": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "$ref": "#/$defs/ChatMessage" } },
+            "output": { "type": "string", "enum": ["text", "json"] },
+            "output_schema": { "$ref": "#/$defs/StructuredOutputSchema" },
+            "options": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+                "max_output_tokens": { "type": "integer", "minimum": 1, "maximum": 32768 },
+                "top_p": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+                "stream": { "type": "boolean", "default": false }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "output": { "const": "json" } }, "required": ["output"] },
+          "then": { "required": ["output_schema"] }
+        },
+        {
+          "if": { "properties": { "output": { "const": "text" } }, "required": ["output"] },
+          "then": { "not": { "required": ["output_schema"] } }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "ImageGenerationRequest": {
+      "allOf": [
+        { "$ref": "#/$defs/BaseRequest" },
+        {
+          "type": "object",
+          "required": ["kind", "prompt"],
+          "properties": {
+            "kind": { "const": "image" },
+            "prompt": { "type": "string", "minLength": 1, "maxLength": 10000 },
+            "negative_prompt": { "type": "string", "maxLength": 10000 },
+            "size": { "type": "string", "pattern": "^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$" },
+            "count": { "type": "integer", "minimum": 1, "maximum": 4 },
+            "options": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "style": { "type": "string", "maxLength": 128 },
+                "quality": { "type": "string", "enum": ["standard", "high"] }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "VideoGenerationRequest": {
+      "allOf": [
+        { "$ref": "#/$defs/BaseRequest" },
+        {
+          "type": "object",
+          "required": ["kind", "prompt", "duration_seconds", "aspect_ratio"],
+          "properties": {
+            "kind": { "const": "video" },
+            "prompt": { "type": "string", "minLength": 1, "maxLength": 10000 },
+            "duration_seconds": { "type": "number", "minimum": 1, "maximum": 60 },
+            "aspect_ratio": { "type": "string", "enum": ["9:16", "1:1", "16:9"] },
+            "inputs": { "type": "array", "maxItems": 2, "items": { "$ref": "#/$defs/MediaInput" } },
+            "options": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "fps": { "type": "integer", "enum": [24, 25, 30] },
+                "seed": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "AssetOutput": {
+      "type": "object", "additionalProperties": false, "required": ["asset_id", "mime_type"],
+      "properties": {
+        "asset_id": { "$ref": "#/$defs/Id" },
+        "mime_type": { "type": "string" },
+        "byte_size": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "duration_seconds": { "type": "number", "minimum": 0 }
+      }
+    },
+    "GenerationResult": {
+      "type": "object", "additionalProperties": false, "required": ["kind"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/Kind" },
+        "text": { "type": "string" },
+        "json": { "type": "object", "additionalProperties": true },
+        "assets": { "type": "array", "items": { "$ref": "#/$defs/AssetOutput" } },
+        "usage": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 },
+            "estimated_cost_micros": { "type": "integer", "minimum": 0 }
+          }
+        }
+      },
+      "oneOf": [
+        { "required": ["kind", "text"], "properties": { "kind": { "const": "llm" } } },
+        { "required": ["kind", "json"], "properties": { "kind": { "const": "llm" } } },
+        { "required": ["kind", "assets"], "properties": { "kind": { "enum": ["image", "video"] } } }
+      ]
+    },
+    "GenerationJob": {
+      "type": "object", "additionalProperties": false,
+      "required": ["job_id", "request_id", "workspace_id", "provider", "model", "kind", "state", "created_at", "updated_at"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/Id" },
+        "request_id": { "$ref": "#/$defs/Id" },
+        "workspace_id": { "$ref": "#/$defs/Id" },
+        "idempotency_key": { "type": "string" },
+        "parent_job_id": {
+          "$ref": "#/$defs/Id",
+          "description": "Original job reference when this record is a retry attempt; absent for the first attempt."
+        },
+        "provider": { "$ref": "#/$defs/Provider" },
+        "external_job_id": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Opaque provider job reference; provider response fields remain outside this contract." },
+        "model": { "type": "string" },
+        "kind": { "$ref": "#/$defs/Kind" },
+        "state": { "$ref": "#/$defs/TaskState" },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "created_at": { "$ref": "#/$defs/Timestamp" },
+        "updated_at": { "$ref": "#/$defs/Timestamp" },
+        "completed_at": { "$ref": "#/$defs/Timestamp" },
+        "result": { "$ref": "#/$defs/GenerationResult" },
+        "error": { "$ref": "./error.schema.json#/$defs/Error" }
+      }
+    },
+    "SubmitResponse": {
+      "type": "object", "additionalProperties": false,
+      "required": ["job", "accepted_at"],
+      "properties": { "job": { "$ref": "#/$defs/GenerationJob" }, "accepted_at": { "$ref": "#/$defs/Timestamp" } }
+    }
+  }
+}

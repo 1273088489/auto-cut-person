@@ -1,0 +1,29 @@
+{
+  "provider": "agnes",
+  "declaration_version": "1.0",
+  "contract_version": "v1",
+  "published_at": "2026-01-15T00:00:00Z",
+  "capabilities": [
+    {
+      "kind": "llm",
+      "models": ["agnes-2.0-flash"],
+      "operations": ["submit", "status", "result", "cancel", "estimate_cost"],
+      "features": ["text", "structured_json", "streaming"],
+      "limits": { "max_output_tokens": 32768 }
+    },
+    {
+      "kind": "image",
+      "models": ["agnes-image-2.0-flash"],
+      "operations": ["submit", "status", "result", "estimate_cost"],
+      "features": ["text_to_image"],
+      "limits": { "max_count": 4 }
+    },
+    {
+      "kind": "video",
+      "models": ["agnes-video-v2"],
+      "operations": ["submit", "status", "result", "cancel", "estimate_cost", "verify_webhook"],
+      "features": ["text_to_video", "image_guidance"],
+      "limits": { "max_duration_seconds": 60 }
+    }
+  ]
+}

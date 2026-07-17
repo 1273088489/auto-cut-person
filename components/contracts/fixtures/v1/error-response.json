@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "PROVIDER_TIMEOUT",
+    "message": "The generation provider did not respond before the deadline.",
+    "retryable": true,
+    "retry_after_seconds": 30,
+    "request_id": "req_demo_video_001",
+    "details": { "operation": "status", "attempt": 2 }
+  }
+}
