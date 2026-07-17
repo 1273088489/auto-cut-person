@@ -25,3 +25,18 @@ All prompts use the same handoff fields:
 下一步负责人
 ```
 
+## Minimal launcher
+
+The full task file is the source of truth. A new conversation can start with
+this compact message, provided the worktree path is correct:
+
+```text
+请严格按照 docs/tasks/TASK-001-contracts.md 中的指令执行当前任务。
+先确认 pwd、当前 Git 分支和工作树状态；工作目录必须是
+/home/angel/projects/auto-cut2.0-worktrees/contracts，然后阅读该任务中要求的所有前置文档。
+完成后将报告追加到当前 TASK-001-contracts.md 的“执行记录与交接”章节，并在聊天中简要汇报。
+```
+
+Replace the task ID, component name, and worktree path for other tasks. If the
+agent reports a dirty worktree, wrong branch, or missing baseline, stop and
+resolve that before implementation.
