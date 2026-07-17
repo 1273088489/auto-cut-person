@@ -86,6 +86,8 @@ git merge main --ff-only
 
 同步成功后，再开启 TASK-002 的新对话。不要在旧工作树中直接切换到别的任务。
 
+如果该工作树已经有未提交代码，**不要执行同步命令**。先让当前任务完成验证并提交；随后在主仓库合并它，再按本手册启动下一个任务。这样不会覆盖正在进行的实现或交接记录。
+
 ## 任务映射
 
 | 任务 | 工作树 | 分支 | 任务文件 |
@@ -98,6 +100,23 @@ git merge main --ff-only
 | TASK-006 | `/home/angel/projects/auto-cut2.0-worktrees/web-app` | `task/web-app` | `docs/tasks/TASK-006-web-app.md` |
 | TASK-007 | `/home/angel/projects/auto-cut2.0-worktrees/infra` | `task/infra` | `docs/tasks/TASK-007-infra.md` |
 | TASK-008 | `/home/angel/projects/auto-cut2.0-worktrees/e2e` | `task/e2e` | `docs/tasks/TASK-008-e2e.md` |
+
+## 八个任务的具体入口
+
+每一项都按 A、B、C、D 四步执行；下面给出该任务唯一需要替换的入口信息。
+
+| 任务 | A 步骤进入目录 | B 步骤读取的任务文件 | D 步骤合并的分支 |
+|---|---|---|---|
+| TASK-001 | `cd /home/angel/projects/auto-cut2.0-worktrees/contracts` | `docs/tasks/TASK-001-contracts.md` | `task/contracts` |
+| TASK-002 | `cd /home/angel/projects/auto-cut2.0-worktrees/new-api-gateway` | `docs/tasks/TASK-002-new-api-gateway.md` | `task/new-api-gateway` |
+| TASK-003 | `cd /home/angel/projects/auto-cut2.0-worktrees/control-plane` | `docs/tasks/TASK-003-control-plane.md` | `task/control-plane` |
+| TASK-004 | `cd /home/angel/projects/auto-cut2.0-worktrees/media-worker` | `docs/tasks/TASK-004-media-worker.md` | `task/media-worker` |
+| TASK-005 | `cd /home/angel/projects/auto-cut2.0-worktrees/renderer` | `docs/tasks/TASK-005-renderer.md` | `task/renderer` |
+| TASK-006 | `cd /home/angel/projects/auto-cut2.0-worktrees/web-app` | `docs/tasks/TASK-006-web-app.md` | `task/web-app` |
+| TASK-007 | `cd /home/angel/projects/auto-cut2.0-worktrees/infra` | `docs/tasks/TASK-007-infra.md` | `task/infra` |
+| TASK-008 | `cd /home/angel/projects/auto-cut2.0-worktrees/e2e` | `docs/tasks/TASK-008-e2e.md` | `task/e2e` |
+
+例如要开始 TASK-004：进入表格中的目录，运行 A 步骤的三条检查命令；新对话中要求严格执行 `TASK-004-media-worker.md`；完成后按 C 步骤检查并提交 `task/media-worker`；最后按 D 步骤合并该分支。
 
 ## 推荐顺序
 
@@ -117,4 +136,3 @@ git merge main --ff-only
 - 智能体中断：新对话先读取同一任务文件和已有交接记录，再从当前工作树状态继续。
 - 已提交但未合并：仍按 C、D 步骤检查后合并；不要重复创建工作树。
 - 合并冲突：保留双方有依据的改动，完成测试后再提交合并结果；不使用破坏性重置命令。
-
