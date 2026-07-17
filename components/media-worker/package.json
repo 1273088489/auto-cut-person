@@ -1,0 +1,13 @@
+{
+  "name": "@auto-cut/media-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Provider-neutral asynchronous media orchestration",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-isolation=none"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
