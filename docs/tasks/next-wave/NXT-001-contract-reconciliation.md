@@ -117,3 +117,47 @@
   - `backend-architect`（NXT-004）：按 002 migration 实现 PostgreSQL adapter、upgrade/rollback 实测和 status_reference 一致性约束。
   - `ai-engineer`（NXT-006）与 `backend-architect`（NXT-007）：消费 `completed`/receipt 语义，完成上游模型映射及 Image response mode 的本地 mock 回放。
   - `frontend-developer`（NXT-010）：只通过 `control-plane.openapi.yaml` 实现 Web HTTP adapter，不复刻 Provider 字段。
+
+### 2026-07-18 Control Plane 认证合同 follow-up
+
+- 执行时间：`2026-07-18 19:11:40 CST`
+- 工作树：`/tmp/auto-cut2.0-control-contract-fix`
+- 分支：`fix/control-plane-contract-auth`
+- 任务状态：修复实现与本地验证完成，等待用户审阅；未提交、未同步、未合并。
+- 安全约束：仅使用合成合同与本地测试数据；未调用真实 API，未使用或读取真实密钥、真实 Provider 响应或真实用户数据。
+- `agent_invocations`:
+  - `api-platform-engineer`：唯一实现 owner；完整读取角色规范、NXT-001/002/003 任务与交接、Contracts/Control Plane 合同和 E2E tests，完成 v1 additive 合同修复与自动一致性回归。
+  - `application-security-engineer`：只读复核 Bearer principal、401/403/404、防枚举和角色矩阵；要求并确认 task cancellation 保持 `owner/admin`，不可见资源返回相同公共 message/body 且无原因型 details，principal 必须由可信认证层验证后注入；最终复核无剩余 blocking。
+- `scope_completed`:
+  - 统一 `DEPENDENCY_UNAVAILABLE` 为 registry 已发布的 HTTP `503`，移除 export download 的错误 `409` 映射。
+  - 将 sanitizer `public_error_codes` 补齐为与 error schema enum 和 error registry codes 精确相同的集合，不改变公开 error fields/details 脱敏 allowlist。
+  - 所有 Bearer operation 显式声明 `401`；发布 `Forbidden` `403`、operation 级 subject type/role 矩阵和统一隐藏策略。
+  - `createRevision`、`recordApproval`、`createExport` 的复合 `409` response 明确同时允许 `IDEMPOTENCY_CONFLICT` 与各自业务冲突码；其余强制 `Idempotency-Key` 写操作继续声明幂等冲突。
+  - E2E contracts tests 新增 error schema/registry/sanitizer 精确集合一致性，以及 OpenAPI auth、error status、role/hiding 和 idempotency 语义回归。
+- `files_changed`:
+  - `components/contracts/README.md`
+  - `components/contracts/openapi/v1/control-plane.openapi.yaml`
+  - `components/contracts/security/v1/sanitizer-policy.json`
+  - `components/e2e/test/contracts.test.js`
+  - `docs/tasks/next-wave/NXT-001-contract-reconciliation.md`（本 follow-up 记录）
+- `contracts_changed`:
+  - Principal 只能来自 handler 执行前由可信认证 verifier 验证 Bearer token 后注入的不可变 subject/claims；body、query 和 `X-*` identity 字段必须忽略或拒绝。
+  - Workspace 读操作允许 `owner/admin/member/viewer`，普通写操作允许 `owner/admin/member`，approval 和 task cancellation 仅允许 `owner/admin`；`worker` 仅保留给内部服务接口，不授权公开 Bearer operation。
+  - 未认证返回 `401 AUTHENTICATION_REQUIRED`；已认证但 subject type/role 不足返回 `403 PERMISSION_DENIED`；无 membership、跨 workspace 引用和未知资源统一返回相同 `404 RESOURCE_NOT_FOUND` 公共 message/body，禁止原因型 details。
+  - OpenAPI reusable responses 使用 `x-error-codes` 发布同一 HTTP status 下的稳定 machine-readable 语义，并由测试核对 registry status。
+- `verification`:
+  - `components/e2e`: `npm ci --offline --ignore-scripts`，使用 lockfile 和本地缓存恢复依赖，未访问网络，0 vulnerabilities。
+  - `components/e2e`: `npm run test:contracts`，6/6 通过；新增两项一致性/auth 回归通过。
+  - `components/e2e`: `npm test`，15 passed、0 failed、2 个既有环境 skip；skip 为 real Provider smoke 未显式启用和 Renderer pinned toolchain 不可用。
+  - `components/control-plane`: `npm test`，8/8 通过，确认既有 workspace 授权、task transition 和 sanitizer 边界未回归。
+  - AppSec 定向 sanitizer 回归：1/1 通过；20 个公开 error code 均保持稳定，合成 canary 被清洗且 raw details 被丢弃。
+  - `node --check test/contracts.test.js`：通过。
+  - `git diff --check`：通过。
+- `known_risks`:
+  - 本 follow-up 只修复 Contracts 与静态/本地合同回归，未实现或启动 Control Plane HTTP runtime；401/403/404 和可信 principal 注入仍需 NXT-003 API tests 证明实际行为。
+  - `worker` 的内部 service interface 不属于公开 v1 Bearer surface，本次没有新增内部 endpoint；后续实现不得借 `worker` role 绕过公开角色矩阵。
+  - 复合 `409` 共享同一 ErrorResponse schema，调用方必须依据稳定 `error.code` 区分幂等冲突和业务冲突，服务实现不得依赖 message 匹配。
+  - 两个既有 E2E 环境 skip 未改变；本次未启用真实 Provider smoke，也未进行真实网络调用。
+- `next_owner`:
+  - 用户审阅并将本修复合并到 `main` 后，`backend-architect` 重新执行 NXT-003 Gate，按 role/hidden/error/idempotency 合同实现 HTTP runtime 和 API 回归。
+  - `application-security-engineer` 在 NXT-003 复核 token verifier、immutable principal、跨 workspace 等形 404 和 public error sanitizer 的运行时证据。

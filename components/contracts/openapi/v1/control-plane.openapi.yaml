@@ -3,8 +3,9 @@ info:
   title: AUTO-cut Control Plane HTTP Contract
   version: 1.0.0
   description: >-
-    Versioned workspace API. The authenticated principal is supplied by the
-    bearer token; callers cannot choose actor or user fields in request bodies.
+    Versioned workspace API. A trusted authentication layer verifies the bearer
+    token and injects immutable subject and claims before the handler runs;
+    body, query, and X-* identity fields are ignored or rejected.
 servers:
   - url: https://control-plane.auto-cut.invalid
     description: Synthetic contract server; no live service
@@ -38,6 +39,7 @@ paths:
       operationId: getPrincipal
       tags: [identity]
       security: [{ bearerAuth: [] }]
+      x-authorized-subject-types: [user, service]
       responses:
         '200': { description: Authenticated subject and workspace roles, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Principal' } } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -46,11 +48,14 @@ paths:
       operationId: createWorkspace
       tags: [workspace]
       security: [{ bearerAuth: [] }]
+      x-authorized-subject-types: [user]
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, minLength: 1, maxLength: 200 } } } } } }
       responses:
         '201': { description: Workspace created, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Workspace' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
   /v1/workspaces/{workspaceId}/projects:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
@@ -58,18 +63,24 @@ paths:
       operationId: listProjects
       tags: [project]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Projects, content: { application/json: { schema: { allOf: [{ $ref: '../../schemas/v1/control-plane.schema.json#/$defs/List' }, { type: object, properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Project' } } } }] } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       operationId: createProject
       tags: [project]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, minLength: 1, maxLength: 200 }, description: { type: string, maxLength: 2000 } } } } } }
       responses:
         '201': { description: Project created, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Project' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
   /v1/workspaces/{workspaceId}/projects/{projectId}/revisions:
@@ -78,31 +89,40 @@ paths:
       operationId: listRevisions
       tags: [project]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Revisions, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Revision' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       operationId: createRevision
       tags: [project]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/IfMatch' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [manifest], properties: { manifest: { type: object, additionalProperties: true } } } } } }
       responses:
         '201': { description: Revision created, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Revision' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/StaleRevision' }
+        '409': { $ref: '#/components/responses/RevisionConflict' }
   /v1/workspaces/{workspaceId}/assets:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
     post:
       operationId: createAsset
       tags: [asset]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [project_id, kind], properties: { project_id: { type: string }, kind: { type: string, enum: [image, video, audio, document] }, upload_intent: { type: object, additionalProperties: false, required: [content_type, byte_size], properties: { content_type: { type: string }, byte_size: { type: integer, minimum: 1 } } }, metadata: { type: object, additionalProperties: true } } } } } }
       responses:
         '201': { description: Asset recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Asset' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
   /v1/workspaces/{workspaceId}/tasks:
@@ -111,18 +131,24 @@ paths:
       operationId: listTasks
       tags: [task]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Tasks, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       operationId: createTask
       tags: [task]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [type, revision_id], properties: { type: { type: string, enum: [generation, render, export] }, project_id: { type: string }, revision_id: { type: string }, input: { type: object, additionalProperties: true } } } } } }
       responses:
         '202': { description: Task queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
   /v1/workspaces/{workspaceId}/tasks/{taskId}/cancel:
@@ -130,9 +156,12 @@ paths:
       operationId: cancelTask
       tags: [task]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/TaskId' }]
       responses:
         '202': { description: Cancellation accepted, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/TaskNotCancellable' }
   /v1/workspaces/{workspaceId}/approvals:
@@ -140,33 +169,42 @@ paths:
       operationId: recordApproval
       tags: [approval]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id], properties: { revision_id: { type: string }, render_task_id: { type: string } } } } } }
       responses:
         '201': { description: Approval recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Approval' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/StaleRevision' }
+        '409': { $ref: '#/components/responses/ApprovalConflict' }
   /v1/workspaces/{workspaceId}/exports:
     post:
       operationId: createExport
       tags: [export]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id, approval_id], properties: { revision_id: { type: string }, render_task_id: { type: string }, approval_id: { type: string }, profile: { type: string } } } } } }
       responses:
         '202': { description: Export queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/ApprovalRequired' }
+        '409': { $ref: '#/components/responses/ExportConflict' }
   /v1/workspaces/{workspaceId}/exports/{exportId}/download:
     get:
       operationId: getExportDownload
       tags: [export]
       security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member, viewer]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ExportId' }]
       responses:
         '200': { description: Export metadata and short-lived private URL, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/DependencyUnavailable' }
+        '503': { $ref: '#/components/responses/DependencyUnavailable' }
 components:
   parameters:
     WorkspaceId: { name: workspaceId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
@@ -176,18 +214,31 @@ components:
     IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 256 } }
     IfMatch: { name: If-Match, in: header, required: false, description: Expected resource version, schema: { type: string, pattern: '^"[0-9]+"$' } }
   responses:
-    BadRequest: { description: Invalid request, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    Unauthorized: { description: Missing or invalid authentication, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    NotFound: { description: Resource is absent or not visible in the workspace, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    IdempotencyConflict: { description: Idempotency key fingerprint conflict, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    StaleRevision: { description: Revision or version precondition failed, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    ApprovalRequired: { description: Exact revision/render approval is required, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    TaskNotCancellable: { description: Task is terminal, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    DependencyUnavailable: { description: Required dependency is unavailable, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    BadRequest: { description: Invalid request, x-error-codes: [INVALID_REQUEST], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    Unauthorized: { description: Missing or invalid authentication, x-error-codes: [AUTHENTICATION_REQUIRED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    Forbidden: { description: Authenticated principal lacks the required subject type or workspace role, x-error-codes: [PERMISSION_DENIED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    NotFound: { description: Resource is absent or not visible in the workspace, x-error-codes: [RESOURCE_NOT_FOUND], x-public-message: Resource not found, x-details-policy: forbidden, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    IdempotencyConflict: { description: Idempotency key fingerprint conflict, x-error-codes: [IDEMPOTENCY_CONFLICT], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    RevisionConflict: { description: Idempotency key fingerprint conflict or revision/version precondition failure, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    ApprovalConflict: { description: Idempotency key fingerprint conflict or stale revision/render association, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    ExportConflict: { description: Idempotency key fingerprint conflict or missing exact revision/render approval, x-error-codes: [IDEMPOTENCY_CONFLICT, APPROVAL_REQUIRED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    TaskNotCancellable: { description: Task is terminal, x-error-codes: [TASK_NOT_CANCELLABLE], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    DependencyUnavailable: { description: Required dependency is unavailable, x-error-codes: [DEPENDENCY_UNAVAILABLE], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: opaque }
 x-contract-rules:
   contract_version: v1
-  principal_source: authenticated bearer subject; never request body
+  principal_source: trusted authentication verifier validates the Bearer token and injects immutable subject and claims before the handler; body, query, and X-* identity fields are ignored or rejected
+  forbidden_principal_sources: [request_body, query, x-actor-id, x-user-id, x-subject-id]
   state_schema: ../../schemas/v1/task-state.schema.json
   sensitive-fields: [provider_credentials, raw_provider_response, signed_provider_url]
+x-authorization-policy:
+  unauthenticated: { http_status: 401, error_code: AUTHENTICATION_REQUIRED }
+  insufficient_role: { http_status: 403, error_code: PERMISSION_DENIED }
+  hidden_resource:
+    http_status: 404
+    error_code: RESOURCE_NOT_FOUND
+    public_message: Resource not found
+    body_shape: Identical ErrorResponse without reason-specific details
+    applies_to: [absent_workspace_membership, cross_workspace_reference, unknown_resource]
+  worker_role: Reserved for internal service interfaces; denied on public Bearer operations unless explicitly listed by an operation.
