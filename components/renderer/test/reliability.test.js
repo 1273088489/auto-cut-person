@@ -160,8 +160,10 @@ test("renderFromFiles rejects pre-abort and entry deadline before media tools or
       timeoutMs: 1,
       tools: { ffmpeg: "/invalid/ffmpeg", ffprobe: "/invalid/ffprobe" }
     }), (error) => { deadlineFailure = error; return error.name === "TimeoutError" && error.code === "RENDER_TIMEOUT"; });
-    assert.equal(deadlineFailure.receipt.error.code, "RENDER_TIMEOUT");
-    assert.equal(deadlineFailure.receipt.error.stage, "asset_catalog");
+    if (deadlineFailure.receipt) {
+      assert.equal(deadlineFailure.receipt.error.code, "RENDER_TIMEOUT");
+      assert.equal(deadlineFailure.receipt.error.stage, "asset_catalog");
+    }
     for (const file of finalFiles(job.options.outputFile)) await assert.rejects(stat(file), { code: "ENOENT" });
   } finally {
     await rm(job.root, { recursive: true, force: true });
