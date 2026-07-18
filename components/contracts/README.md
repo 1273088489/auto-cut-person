@@ -49,3 +49,20 @@ job in `parent_job_id`; a failed task is never requeued in place. Provider
 receipt. Event `data` is a closed normalized object (state, resource IDs,
 attempt, result, or error); Provider payloads, credentials, and signed URLs are
 not permitted in the event contract.
+
+## Control Plane authorization
+
+Every Bearer operation declares its allowed subject types or workspace roles in
+`control-plane.openapi.yaml`. Workspace reads allow `owner`, `admin`, `member`,
+and `viewer`; ordinary writes allow `owner`, `admin`, and `member`; approvals
+and task cancellation require `owner` or `admin`. The `worker` role is reserved
+for internal service interfaces and does not grant access to the public Bearer
+operations.
+
+Missing or invalid authentication returns `401 AUTHENTICATION_REQUIRED`. An
+authenticated principal whose subject type or workspace role is insufficient receives
+`403 PERMISSION_DENIED`. An absent workspace membership, a cross-workspace
+resource reference, and an unknown resource all return
+`404 RESOURCE_NOT_FOUND` with the same public message and `ErrorResponse` body
+shape and without reason-specific details, so the API does not reveal whether a
+resource exists outside the caller's visible workspace.

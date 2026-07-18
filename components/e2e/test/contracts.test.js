@@ -13,6 +13,7 @@ const schemaNames = ["generation", "error", "event", "provider", "task-state", "
 const fixtureNames = ["llm-request", "llm-response", "image-request", "image-response", "video-request", "video-response", "error-response", "provider-capabilities", "job-state-changed-event"];
 
 async function readJson(file) { return JSON.parse(await readFile(file, "utf8")); }
+const sorted = (values) => [...values].sort();
 
 test("v1 fixtures validate against their normalized schemas and contain only synthetic data", async () => {
   const ajv = new Ajv2020({ strict: false, allErrors: true });
@@ -73,6 +74,99 @@ test("OpenAPI stays normalized, resolves local refs, and exposes no provider cre
   assert.ok(documents[1].paths["/readyz"], context("readiness path", "missing"));
 });
 
+test("error schema, registry, and sanitizer publish one exact code allowlist", async () => {
+  const schema = await readJson(path.join(contracts, "schemas/v1/error.schema.json"));
+  const registry = parseYaml(await readFile(path.join(contracts, "errors/v1/error-codes.yaml"), "utf8"));
+  const policy = await readJson(path.join(contracts, "security/v1/sanitizer-policy.json"));
+  const schemaCodes = schema.$defs.Error.properties.code.enum;
+  const registryCodes = Object.keys(registry.codes);
+
+  assert.deepEqual(sorted(registryCodes), sorted(schemaCodes), "error registry must exactly match the error schema enum");
+  assert.deepEqual(sorted(policy.public_error_codes), sorted(schemaCodes), "sanitizer public error allowlist must exactly match the error schema enum");
+  assert.equal(new Set(schemaCodes).size, schemaCodes.length, "error schema codes must be unique");
+  assert.equal(new Set(policy.public_error_codes).size, policy.public_error_codes.length, "sanitizer error codes must be unique");
+  for (const [code, definition] of Object.entries(registry.codes)) {
+    assert.equal(typeof definition.retryable, "boolean", `${code} retryable must be boolean`);
+    assert.ok(Number.isInteger(definition.http_status), `${code} http_status must be an integer`);
+  }
+});
+
+test("Control Plane OpenAPI fixes authentication, authorization, hiding, and idempotency semantics", async () => {
+  const document = parseYaml(await readFile(path.join(contracts, "openapi/v1/control-plane.openapi.yaml"), "utf8"));
+  const registry = parseYaml(await readFile(path.join(contracts, "errors/v1/error-codes.yaml"), "utf8"));
+  const operations = openapiOperations(document);
+  const byId = Object.fromEntries(operations.map(({ operation }) => [operation.operationId, operation]));
+  const bearerOperations = operations.filter(({ operation }) =>
+    operation.security?.some((requirement) => Object.prototype.hasOwnProperty.call(requirement, "bearerAuth"))
+  );
+
+  for (const { operation } of bearerOperations) {
+    assert.equal(operation.responses?.["401"]?.$ref, "#/components/responses/Unauthorized", `${operation.operationId} must declare Unauthorized`);
+  }
+
+  const expectedRoles = {
+    listProjects: ["owner", "admin", "member", "viewer"],
+    createProject: ["owner", "admin", "member"],
+    listRevisions: ["owner", "admin", "member", "viewer"],
+    createRevision: ["owner", "admin", "member"],
+    createAsset: ["owner", "admin", "member"],
+    listTasks: ["owner", "admin", "member", "viewer"],
+    createTask: ["owner", "admin", "member"],
+    cancelTask: ["owner", "admin"],
+    recordApproval: ["owner", "admin"],
+    createExport: ["owner", "admin", "member"],
+    getExportDownload: ["owner", "admin", "member", "viewer"]
+  };
+  const workspaceOperationIds = operations
+    .filter(({ route, operation }) => route.includes("{workspaceId}") && operation.security?.some((requirement) => "bearerAuth" in requirement))
+    .map(({ operation }) => operation.operationId);
+  assert.deepEqual(sorted(workspaceOperationIds), sorted(Object.keys(expectedRoles)), "every workspace Bearer operation must publish a role matrix");
+  for (const [operationId, roles] of Object.entries(expectedRoles)) {
+    assert.deepEqual(byId[operationId]["x-authorized-roles"], roles, `${operationId} role matrix drifted`);
+    assert.equal(byId[operationId].responses?.["403"]?.$ref, "#/components/responses/Forbidden", `${operationId} must declare Forbidden`);
+    assert.equal(byId[operationId].responses?.["404"]?.$ref, "#/components/responses/NotFound", `${operationId} must hide absent and cross-workspace resources`);
+    assert.doesNotMatch(JSON.stringify(roles), /worker/, `${operationId} must not expose the internal worker role`);
+  }
+  assert.deepEqual(byId.getPrincipal["x-authorized-subject-types"], ["user", "service"]);
+  assert.deepEqual(byId.createWorkspace["x-authorized-subject-types"], ["user"]);
+  assert.equal(byId.createWorkspace.responses?.["403"]?.$ref, "#/components/responses/Forbidden");
+
+  assert.deepEqual(document["x-authorization-policy"].unauthenticated, { http_status: 401, error_code: "AUTHENTICATION_REQUIRED" });
+  assert.deepEqual(document["x-authorization-policy"].insufficient_role, { http_status: 403, error_code: "PERMISSION_DENIED" });
+  assert.deepEqual(document["x-authorization-policy"].hidden_resource, {
+    http_status: 404,
+    error_code: "RESOURCE_NOT_FOUND",
+    public_message: "Resource not found",
+    body_shape: "Identical ErrorResponse without reason-specific details",
+    applies_to: ["absent_workspace_membership", "cross_workspace_reference", "unknown_resource"]
+  });
+  assert.equal(document.components.responses.NotFound["x-public-message"], "Resource not found");
+  assert.equal(document.components.responses.NotFound["x-details-policy"], "forbidden");
+  assert.match(document["x-contract-rules"].principal_source, /trusted authentication verifier validates the Bearer token and injects immutable subject and claims before the handler/);
+  assert.deepEqual(document["x-contract-rules"].forbidden_principal_sources, ["request_body", "query", "x-actor-id", "x-user-id", "x-subject-id"]);
+
+  const idempotentOperations = ["createWorkspace", "createProject", "createRevision", "createAsset", "createTask", "recordApproval", "createExport"];
+  for (const operationId of idempotentOperations) {
+    const operation = byId[operationId];
+    assert.ok(operation.parameters?.some((parameter) => parameter.$ref === "#/components/parameters/IdempotencyKey"), `${operationId} must require Idempotency-Key`);
+    const conflict = resolveResponse(document, operation.responses?.["409"]);
+    assert.ok(conflict?.["x-error-codes"]?.includes("IDEMPOTENCY_CONFLICT"), `${operationId} 409 must declare IDEMPOTENCY_CONFLICT`);
+  }
+
+  assert.equal(byId.getExportDownload.responses?.["409"], undefined, "dependency outage must not use 409");
+  const unavailable = resolveResponse(document, byId.getExportDownload.responses?.["503"]);
+  assert.deepEqual(unavailable["x-error-codes"], ["DEPENDENCY_UNAVAILABLE"]);
+
+  for (const { operation } of operations) {
+    for (const [status, response] of Object.entries(operation.responses ?? {})) {
+      const resolved = resolveResponse(document, response);
+      for (const code of resolved?.["x-error-codes"] ?? []) {
+        assert.equal(registry.codes[code]?.http_status, Number(status), `${operation.operationId} maps ${code} to the wrong HTTP status`);
+      }
+    }
+  }
+});
+
 test("event fixture rejects provider payload leakage", async () => {
   const event = await readJson(path.join(contracts, "fixtures/v1/job-state-changed-event.json"));
   const leaked = structuredClone(event);
@@ -111,4 +205,20 @@ async function assertLocalRefsResolvable(value, sourceFile) {
     assert.ok(current && Object.prototype.hasOwnProperty.call(current, key), `unresolved ref ${value.$ref}`);
     current = current[key];
   }
+}
+
+function openapiOperations(document) {
+  const methods = new Set(["get", "post", "put", "patch", "delete"]);
+  return Object.entries(document.paths).flatMap(([route, pathItem]) =>
+    Object.entries(pathItem)
+      .filter(([method]) => methods.has(method))
+      .map(([method, operation]) => ({ route, method, operation }))
+  );
+}
+
+function resolveResponse(document, response) {
+  if (!response?.$ref) return response;
+  const prefix = "#/components/responses/";
+  assert.ok(response.$ref.startsWith(prefix), `unsupported response ref ${response.$ref}`);
+  return document.components.responses[response.$ref.slice(prefix.length)];
 }
