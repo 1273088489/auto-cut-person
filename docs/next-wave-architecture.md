@@ -1,6 +1,6 @@
 # 下一轮项目架构书
 
-状态：`Approved for task preparation`
+状态：`Prepared for review`
 规划基线：`main@5c06986`
 依据：`docs/audits/2026-07-18-full-project-audit.md`
 
