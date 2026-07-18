@@ -7,8 +7,18 @@ const RATIOS = new Map([
   ["16:9", 16 / 9]
 ]);
 
-export async function readJson(file) {
-  return JSON.parse(await readFile(file, "utf8"));
+export async function readJson(file, options = {}) {
+  throwIfAborted(options.signal);
+  let contents;
+  try {
+    contents = await readFile(file, { encoding: "utf8", signal: options.signal });
+  } catch (error) {
+    if (options.signal?.aborted && options.signal.reason instanceof Error) throw options.signal.reason;
+    throw error;
+  }
+  const value = JSON.parse(contents);
+  throwIfAborted(options.signal);
+  return value;
 }
 
 export function validateManifest(manifest) {
@@ -117,8 +127,10 @@ function validateThumbnail(thumbnail, durationMs) {
   assert(thumbnail.format === "jpeg", "thumbnail.format must be jpeg");
 }
 
-export async function resolveAssetCatalog(catalogFile, manifest) {
-  const catalog = await readJson(catalogFile);
+export async function resolveAssetCatalog(catalogFile, manifest, options = {}) {
+  const signal = options.signal;
+  throwIfAborted(signal);
+  const catalog = await readJson(catalogFile, { signal });
   assertObject(catalog, "asset catalog");
   assertKeys(catalog, ["version", "assetRoot", "assets"], "asset catalog");
   assert(catalog.version === "1.0", "asset catalog version must be 1.0");
@@ -127,8 +139,10 @@ export async function resolveAssetCatalog(catalogFile, manifest) {
   const catalogDir = path.dirname(path.resolve(catalogFile));
   const rootCandidate = path.resolve(catalogDir, catalog.assetRoot);
   const root = await realpath(rootCandidate);
+  throwIfAborted(signal);
   const assets = new Map();
   for (const [index, asset] of catalog.assets.entries()) {
+    throwIfAborted(signal);
     assertObject(asset, `assets[${index}]`);
     assertKeys(asset, ["assetId", "kind", "persisted", "file", "mimeType"], `assets[${index}]`);
     assertAssetId(asset.assetId, `assets[${index}].assetId`);
@@ -141,8 +155,10 @@ export async function resolveAssetCatalog(catalogFile, manifest) {
     assert(!looksLikeUrl(asset.file), `assets[${index}].file must not be a URL`);
     assert(!path.isAbsolute(asset.file), `assets[${index}].file must be relative to assetRoot`);
     const resolved = await realpath(path.resolve(root, asset.file));
+    throwIfAborted(signal);
     assert(isWithin(root, resolved), `assets[${index}].file escapes assetRoot`);
     assert((await stat(resolved)).isFile(), `assets[${index}].file must be a regular file`);
+    throwIfAborted(signal);
     assert(!assets.has(asset.assetId), `duplicate assetId ${asset.assetId}`);
     assets.set(asset.assetId, { ...asset, path: resolved, assetRoot: root });
   }
@@ -152,6 +168,15 @@ export async function resolveAssetCatalog(catalogFile, manifest) {
     assert(reference.kinds.includes(asset.kind), `assetId ${reference.assetId} has kind ${asset.kind}, expected ${reference.kinds.join(" or ")}`);
   }
   return assets;
+}
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  const error = new Error("Renderer manifest operation was aborted");
+  error.name = "AbortError";
+  error.code = "ABORT_ERR";
+  throw error;
 }
 
 function collectAssetReferences(manifest) {

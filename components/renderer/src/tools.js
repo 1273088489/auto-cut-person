@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { constants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { hashFile } from "./hash.js";
 
 const COMPONENT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const POLICY_FILE = path.join(COMPONENT_ROOT, "toolchain", "linux-x64.json");
@@ -77,21 +77,22 @@ async function resolvePinnedTools() {
   };
 }
 
-export async function preflightTools(tools) {
+export async function preflightTools(tools, options = {}) {
   if (!tools?.ffmpeg || !tools?.ffprobe) throw new TypeError("FFmpeg toolchain paths are required");
   if (!tools.expectedRelease || !isSha256(tools.expectedSha256?.ffmpeg) || !isSha256(tools.expectedSha256?.ffprobe)) {
     throw new TypeError("FFmpeg toolchain preflight requires an expected release and two 64-hex SHA-256 values");
   }
   const [ffmpegSha256, ffprobeSha256] = await Promise.all([
-    assertExecutable(tools.ffmpeg, "ffmpeg", tools.expectedSha256?.ffmpeg),
-    assertExecutable(tools.ffprobe, "ffprobe", tools.expectedSha256?.ffprobe)
+    assertExecutable(tools.ffmpeg, "ffmpeg", tools.expectedSha256?.ffmpeg, options.signal),
+    assertExecutable(tools.ffprobe, "ffprobe", tools.expectedSha256?.ffprobe, options.signal)
   ]);
+  const runOptions = { timeoutMs: 10000, signal: options.signal };
   const [ffmpegVersion, buildConfiguration, filters, encoders, ffprobeVersion] = await Promise.all([
-    run(tools.ffmpeg, ["-version"], { timeoutMs: 10000 }),
-    run(tools.ffmpeg, ["-hide_banner", "-buildconf"], { timeoutMs: 10000 }),
-    run(tools.ffmpeg, ["-hide_banner", "-filters"], { timeoutMs: 10000 }),
-    run(tools.ffmpeg, ["-hide_banner", "-encoders"], { timeoutMs: 10000 }),
-    run(tools.ffprobe, ["-version"], { timeoutMs: 10000 })
+    run(tools.ffmpeg, ["-version"], runOptions),
+    run(tools.ffmpeg, ["-hide_banner", "-buildconf"], runOptions),
+    run(tools.ffmpeg, ["-hide_banner", "-filters"], runOptions),
+    run(tools.ffmpeg, ["-hide_banner", "-encoders"], runOptions),
+    run(tools.ffprobe, ["-version"], runOptions)
   ]);
   const capabilities = validateToolchainCapabilities({
     ffmpegVersion: ffmpegVersion.stdout,
@@ -178,32 +179,29 @@ function isSha256(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
 }
 
-async function assertExecutable(file, label, expectedSha256) {
+async function assertExecutable(file, label, expectedSha256, signal) {
   if (!path.isAbsolute(file)) throw new Error(`FFmpeg toolchain preflight failed: ${label} path must be absolute`);
   try {
     const metadata = await stat(file);
     if (!metadata.isFile()) throw new Error("not a regular file");
     await access(file, constants.X_OK);
-    const actualSha256 = await sha256File(file);
+    const { sha256: actualSha256 } = await hashFile(file, { signal });
     if (expectedSha256 && actualSha256 !== expectedSha256) {
       throw new Error(`SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`);
     }
     return actualSha256;
   } catch (error) {
+    if (["AbortError", "TimeoutError", "DiskQuotaError"].includes(error.name)) throw error;
     throw new Error(`FFmpeg toolchain preflight failed: ${label} is not an executable file at ${file}: ${error.message}`);
   }
 }
 
-async function sha256File(file) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest("hex");
-}
-
 export async function run(executable, args, options = {}) {
+  options.signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const timeoutMs = options.timeoutMs ?? 30 * 60 * 1000;
     const maxOutputBytes = options.maxOutputBytes ?? 8 * 1024 * 1024;
+    const killGraceMs = options.killGraceMs ?? 1000;
     const child = spawn(executable, args, {
       cwd: options.cwd,
       env: { ...process.env, ...options.env },
@@ -215,25 +213,43 @@ export async function run(executable, args, options = {}) {
     let outputBytes = 0;
     let failure;
     let settled = false;
+    let killTimer;
+    const terminate = (error) => {
+      if (failure || settled) return;
+      failure = error;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), killGraceMs);
+      killTimer.unref?.();
+    };
     const timer = setTimeout(() => {
-      failure = new Error(`${executable} exceeded ${timeoutMs}ms timeout`);
-      child.kill("SIGKILL");
+      const error = new Error(`${executable} exceeded ${timeoutMs}ms timeout`);
+      error.name = "TimeoutError";
+      error.code = "RENDER_TIMEOUT";
+      terminate(error);
     }, timeoutMs);
-    const collect = (target) => (chunk) => {
+    timer.unref?.();
+    const abort = () => terminate(abortReason(options.signal));
+    options.signal?.addEventListener("abort", abort, { once: true });
+    if (options.signal?.aborted) abort();
+    const collect = (target, observer) => (chunk) => {
       outputBytes += chunk.length;
       if (outputBytes > maxOutputBytes && !failure) {
-        failure = new Error(`${executable} exceeded ${maxOutputBytes} byte output limit`);
-        child.kill("SIGKILL");
+        const error = new Error(`${executable} exceeded ${maxOutputBytes} byte output limit`);
+        error.code = "RENDER_PROCESS_OUTPUT_LIMIT";
+        terminate(error);
         return;
       }
       target.push(chunk);
+      observer?.(chunk);
     };
-    child.stdout.on("data", collect(stdout));
-    child.stderr.on("data", collect(stderr));
+    child.stdout.on("data", collect(stdout, options.onStdout));
+    child.stderr.on("data", collect(stderr, options.onStderr));
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(killTimer);
+      options.signal?.removeEventListener("abort", abort);
       if (error.code === "ENOENT") {
         error.message = `${executable} was not found; run npm run toolchain:install or set both explicit tool paths`;
       }
@@ -243,6 +259,8 @@ export async function run(executable, args, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(killTimer);
+      options.signal?.removeEventListener("abort", abort);
       const result = {
         code,
         signal,
@@ -256,4 +274,12 @@ export async function run(executable, args, options = {}) {
       reject(error);
     });
   });
+}
+
+function abortReason(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const error = new Error("Renderer operation was aborted");
+  error.name = "AbortError";
+  error.code = "ABORT_ERR";
+  return error;
 }
