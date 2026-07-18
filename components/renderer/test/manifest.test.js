@@ -66,16 +66,22 @@ test("asset catalog accepts only persisted files inside its controlled local roo
 
 test("renderer refuses a non-MP4 output contract before invoking media tools", async () => {
   const manifest = validateManifest(await readJson(fixtureFile));
+  let outputFailure;
   await assert.rejects(
     render({ manifest, assets: new Map(), outputFile: "fixture.mkv" }),
-    /must use the .mp4 extension/
+    (error) => { outputFailure = error; return /must use the .mp4 extension/.test(error.message); }
   );
+  assert.equal(outputFailure.receipt.error.stage, "output_contract");
+  assert.equal(outputFailure.receipt.publication.committed, false);
+  let assetFailure;
   await assert.rejects(
     render({
       manifest,
       assets: new Map([["fixture-image", { assetId: "fixture-image", kind: "image", persisted: false, path: "/tmp/image.ppm", assetRoot: "/tmp" }]]),
       outputFile: "fixture.mp4"
     }),
-    /is not persisted/
+    (error) => { assetFailure = error; return /is not persisted/.test(error.message); }
   );
+  assert.equal(assetFailure.receipt.error.stage, "asset_validation");
+  assert.equal(assetFailure.receipt.publication.committed, false);
 });

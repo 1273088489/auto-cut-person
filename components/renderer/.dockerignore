@@ -1,0 +1,5 @@
+.git
+.tmp
+.tools
+node_modules
+npm-debug.log

@@ -1,0 +1,97 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "@auto-cut/renderer-0.1.0",
+  "documentNamespace": "https://auto-cut.invalid/spdx/renderer/0.1.0/btbn-n8.1.2-22-g94138f6973-20260717-linux-x64-gpl",
+  "creationInfo": {
+    "created": "2026-07-17T13:22:00Z",
+    "creators": [
+      "Tool: auto-cut-renderer-supply-chain-1.0"
+    ]
+  },
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-Package-Renderer",
+      "name": "@auto-cut/renderer",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "2064a3333d5e73508843b795026997278d561d7b8ce097e832dad8b28bdcce37"
+        }
+      ],
+      "supplier": "Organization: AUTO-cut"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-Node",
+      "name": "node",
+      "versionInfo": "22.17.0-bookworm-slim",
+      "downloadLocation": "https://hub.docker.com/_/node",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "b04ce4ae4e95b522112c2e5c52f781471a5cbc3b594527bcddedee9bc48c03a0"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:docker/node@22.17.0-bookworm-slim"
+        }
+      ],
+      "supplier": "Organization: Node.js Docker Team"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-FFmpeg",
+      "name": "BtbN/FFmpeg-Builds",
+      "versionInfo": "n8.1.2-22-g94138f6973-20260717",
+      "downloadLocation": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-17-13-22/ffmpeg-n8.1.2-22-g94138f6973-linux64-gpl-8.1.tar.xz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "GPL-3.0-or-later",
+      "licenseDeclared": "GPL-3.0-or-later",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "ca1b5eb366743fc44a415e1496dd39a8b3266d99d786bd3eb8cbd837452e306e"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:github/BtbN/FFmpeg-Builds@n8.1.2-22-g94138f6973-20260717"
+        }
+      ],
+      "supplier": "Organization: BtbN/FFmpeg-Builds"
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-Package-Renderer"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-Renderer",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-Node"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-Renderer",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-FFmpeg"
+    }
+  ]
+}

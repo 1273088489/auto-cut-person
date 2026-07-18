@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { preflightTools, resolveTools, validateToolchainCapabilities } from "../src/tools.js";
+import { preflightTools, resolveTools, run, validateToolchainCapabilities } from "../src/tools.js";
 
 const filters = [
   "adelay", "aformat", "alimiter", "amerge", "anull", "anullsrc", "apad", "aresample",
@@ -98,5 +98,29 @@ test("toolchain preflight rejects an installed binary hash mismatch", async () =
       expectedSha256: { ...tools.expectedSha256, ffmpeg: "0".repeat(64) }
     }),
     /ffmpeg is not an executable file .* SHA-256 mismatch/
+  );
+});
+
+test("run terminates an active child on AbortSignal without waiting for a sleep", async () => {
+  const controller = new AbortController();
+  let ready = false;
+  const promise = run("/bin/sh", ["-c", "echo READY; trap 'exit 0' TERM; while :; do :; done"], {
+    signal: controller.signal,
+    killGraceMs: 50,
+    onStdout(chunk) {
+      if (!ready && chunk.toString().includes("READY")) {
+        ready = true;
+        controller.abort();
+      }
+    }
+  });
+  await assert.rejects(promise, { name: "AbortError" });
+  assert.equal(ready, true);
+});
+
+test("run reports timeout after terminating a child", async () => {
+  await assert.rejects(
+    run("/bin/sh", ["-c", "trap 'exit 0' TERM; while :; do :; done"], { timeoutMs: 10, killGraceMs: 10 }),
+    { name: "TimeoutError", code: "RENDER_TIMEOUT" }
   );
 });

@@ -7,7 +7,9 @@
   "scripts": {
     "test": "node --test --test-isolation=none",
     "fixtures:generate": "node scripts/generate-fixtures.js",
+    "supply-chain:generate": "node scripts/supply-chain.js --write",
     "toolchain:install": "node scripts/install-toolchain.js",
+    "verify:supply-chain": "node scripts/supply-chain.js",
     "verify:toolchain": "node scripts/verify-toolchain.js",
     "verify:fixtures": "node scripts/verify-fixtures.js"
   },
