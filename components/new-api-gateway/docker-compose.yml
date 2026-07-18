@@ -1,37 +1,204 @@
+name: ${COMPOSE_PROJECT_NAME:-auto-cut-new-api}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging: *default-logging
+  security_opt:
+    - no-new-privileges:true
+
 services:
   new-api-db:
-    image: postgres:16-alpine
+    <<: *service-defaults
+    image: ${POSTGRES_IMAGE:-postgres:16.4-alpine3.20}
     environment:
-      POSTGRES_DB: newapi
-      POSTGRES_USER: newapi
-      POSTGRES_PASSWORD: ${NEW_API_DB_PASSWORD:?NEW_API_DB_PASSWORD must be set in .env}
+      POSTGRES_DB: ${NEW_API_DB_NAME:-newapi}
+      POSTGRES_USER: ${NEW_API_DB_USER:-newapi}
+      POSTGRES_PASSWORD_FILE: /run/secrets/new_api_db_password
+    secrets:
+      - new_api_db_password
     volumes:
       - new-api-db-data:/var/lib/postgresql/data
     networks:
-      - gateway-internal
-    restart: unless-stopped
+      - gateway-db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
 
   new-api:
-    image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4}
+    <<: *service-defaults
+    image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4.2@sha256:12c9737a7359a6f275b8b1c019bdb1f90f206bb85f8d74004efa4a7effe332ea}
+    user: "65532:65532"
+    entrypoint: ["/bin/sh", "/opt/auto-cut/new-api-entrypoint.sh"]
+    command: ["--log-dir", "/tmp/new-api-logs"]
     depends_on:
-      - new-api-db
+      new-api-db:
+        condition: service_healthy
     environment:
-      # Names are kept explicit so deployment review can map them to the
-      # selected New API release without putting secrets in this repository.
-      SQL_DSN: postgres://newapi:${NEW_API_DB_PASSWORD}@new-api-db:5432/newapi
-      SESSION_SECRET: ${NEW_API_SESSION_SECRET:?NEW_API_SESSION_SECRET must be set in .env}
-      AGNES_API_BASE_URL: ${AGNES_API_BASE_URL:?AGNES_API_BASE_URL must be set in .env}
-      AGNES_API_KEY: ${AGNES_API_KEY:?AGNES_API_KEY must be set in .env}
-    ports:
-      - "127.0.0.1:${NEW_API_PORT:-3000}:3000"
+      NEW_API_DB_NAME: ${NEW_API_DB_NAME:-newapi}
+      NEW_API_DB_USER: ${NEW_API_DB_USER:-newapi}
+      NEW_API_DB_PASSWORD_FILE: /run/secrets/new_api_db_password
+      NEW_API_SESSION_SECRET_FILE: /run/secrets/new_api_session_secret
+      TZ: ${TZ:-Asia/Shanghai}
+    secrets:
+      - new_api_db_password
+      - new_api_session_secret
+    volumes:
+      - ./scripts/new-api-entrypoint.sh:/opt/auto-cut/new-api-entrypoint.sh:ro
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=65532,gid=65532
+    read_only: true
     networks:
-      - gateway-internal
-    restart: unless-stopped
+      - gateway-db
+      - gateway-upstream
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -q '\"success\":true'"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  gateway-adapter:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${GATEWAY_ADAPTER_IMAGE:-auto-cut/new-api-gateway-adapter:local}
+    depends_on:
+      new-api:
+        condition: service_healthy
+    environment:
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: 8080
+      GATEWAY_STATE_DB: /var/lib/auto-cut-gateway/runtime.sqlite3
+      GATEWAY_UPSTREAM_TIMEOUT_SECONDS: ${GATEWAY_UPSTREAM_TIMEOUT_SECONDS:-15}
+      WORKER_GATEWAY_TOKEN_FILE: /run/secrets/worker_gateway_token
+      NEW_API_GATEWAY_TOKEN_FILE: /run/secrets/new_api_gateway_token
+      AGNES_VIDEO_API_KEY_FILE: /run/secrets/agnes_video_api_key
+      NEW_API_UPSTREAM_BASE_URL: ${NEW_API_UPSTREAM_BASE_URL:-http://new-api:3000}
+      AGNES_VIDEO_BASE_URL: ${AGNES_VIDEO_BASE_URL:-https://provider.invalid}
+    secrets:
+      - worker_gateway_token
+      - new_api_gateway_token
+      - agnes_video_api_key
+    volumes:
+      - gateway-adapter-state:/var/lib/auto-cut-gateway
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=65532,gid=65532
+    read_only: true
+    ports:
+      - "127.0.0.1:${GATEWAY_ADAPTER_PORT:-3080}:8080"
+    networks:
+      - gateway-upstream
+      - gateway-access
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  channel-bootstrap:
+    <<: *service-defaults
+    profiles: ["bootstrap"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${GATEWAY_ADAPTER_IMAGE:-auto-cut/new-api-gateway-adapter:local}
+    command: ["-m", "bootstrap_channels", "apply"]
+    depends_on:
+      new-api:
+        condition: service_healthy
+    environment:
+      NEW_API_ADMIN_URL: http://new-api:3000
+      NEW_API_ADMIN_USER_ID: ${NEW_API_ADMIN_USER_ID:-1}
+      NEW_API_ADMIN_TOKEN_FILE: /run/secrets/new_api_admin_token
+      AGNES_CHANNEL_KEY_FILE: /run/secrets/agnes_channel_key
+      AGNES_LLM_IMAGE_BASE_URL: ${AGNES_LLM_IMAGE_BASE_URL:-https://provider.invalid}
+    secrets:
+      - new_api_admin_token
+      - agnes_channel_key
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=0700,uid=65532,gid=65532
+    networks:
+      - gateway-upstream
+    cap_drop:
+      - ALL
+    restart: "no"
+
+  mock-provider:
+    <<: *service-defaults
+    profiles: ["mock"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${GATEWAY_ADAPTER_IMAGE:-auto-cut/new-api-gateway-adapter:local}
+    command: ["-m", "mock_provider"]
+    environment:
+      MOCK_PROVIDER_HOST: 0.0.0.0
+      MOCK_PROVIDER_PORT: 8080
+      MOCK_CHANNEL_TOKEN_FILES: /run/secrets/new_api_gateway_token,/run/secrets/agnes_channel_key
+      MOCK_VIDEO_TOKEN_FILE: /run/secrets/agnes_video_api_key
+    secrets:
+      - new_api_gateway_token
+      - agnes_channel_key
+      - agnes_video_api_key
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=0700,uid=65532,gid=65532
+    networks:
+      - gateway-upstream
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/live', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
 
 networks:
-  gateway-internal:
-    name: auto-cut-new-api-internal
+  gateway-db:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-new-api}-db
+    internal: true
+  gateway-upstream:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-new-api}-upstream
+    internal: true
+  gateway-access:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-new-api}-access
     internal: true
 
 volumes:
   new-api-db-data:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-new-api}-db-data
+  gateway-adapter-state:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-new-api}-adapter-state
+
+secrets:
+  new_api_db_password:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_db_password
+  new_api_session_secret:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_session_secret
+  worker_gateway_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/worker_gateway_token
+  new_api_gateway_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_gateway_token
+  new_api_admin_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_admin_token
+  agnes_channel_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/agnes_channel_key
+  agnes_video_api_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/agnes_video_api_key

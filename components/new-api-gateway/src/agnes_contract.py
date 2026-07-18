@@ -17,9 +17,17 @@ from sanitizer import redact_string, sanitize_error_contract
 
 VIDEO_STATUS_MAP = {
     "queued": "queued",
-    "in_progress": "running",
-    "completed": "succeeded",
+    "in_progress": "in_progress",
+    # Provider completion is output-ready only. The Worker owns the later
+    # validated private-persistence transition to product ``succeeded``.
+    "completed": "completed",
     "failed": "failed",
+}
+
+MODEL_ALIASES = {
+    "agnes-2.0-flash": "Agnes-2.0-Flash",
+    "agnes-image-2.0-flash": "Agnes-Image-2.0-Flash",
+    "agnes-video-v2": "Agnes-Video-V2.0",
 }
 
 
@@ -81,7 +89,7 @@ def build_image_request(
 def build_video_request(
     prompt: str,
     *,
-    model: str = "agnes-video-v2.0",
+    model: str = "agnes-video-v2",
     image_url: Optional[str] = None,
     duration: Optional[int] = None,
 ) -> Dict[str, Any]:
@@ -97,6 +105,21 @@ def build_video_request(
             raise ContractError("duration must be positive")
         body["duration"] = duration
     return body
+
+
+def upstream_model(alias: str, expected_kind: Optional[str] = None) -> str:
+    """Resolve the single reviewed internal alias to its upstream model ID."""
+    if alias not in MODEL_ALIASES:
+        raise ContractError("unsupported model alias")
+    if expected_kind is not None:
+        prefix_by_kind = {
+            "llm": "agnes-2.0-flash",
+            "image": "agnes-image-2.0-flash",
+            "video": "agnes-video-v2",
+        }
+        if prefix_by_kind.get(expected_kind) != alias:
+            raise ContractError("model alias does not support requested capability")
+    return MODEL_ALIASES[alias]
 
 
 def validate_provider_url(value: str) -> str:
@@ -157,8 +180,10 @@ def video_poll_path(video_id: str) -> str:
     return "/agnesapi?video_id=" + quote(video_id.strip(), safe="")
 
 
-def normalize_video_status(payload: Mapping[str, Any]) -> Dict[str, Any]:
-    """Map Agnes status/result fields to the internal job state contract."""
+def normalize_video_status(
+    payload: Mapping[str, Any], *, expected_video_id: Optional[str] = None
+) -> Dict[str, Any]:
+    """Normalize Agnes poll fields without promoting output-ready to success."""
     if type(payload) is not dict:
         raise ContractError("video poll response must be a plain object")
     # New API custom channels may wrap provider fields in ``data``. Keep root
@@ -176,7 +201,16 @@ def normalize_video_status(payload: Mapping[str, Any]) -> Dict[str, Any]:
     )
     if normalized_status not in VIDEO_STATUS_MAP:
         raise ContractError("unsupported video status")
-    result: Dict[str, Any] = {"status": VIDEO_STATUS_MAP[normalized_status]}
+    response_video_id = _first_not_none(source.get("video_id"), payload.get("video_id"))
+    if not isinstance(response_video_id, str) or not response_video_id.strip():
+        raise ContractError("video poll response is missing video_id")
+    response_video_id = response_video_id.strip()
+    if expected_video_id is not None and response_video_id != expected_video_id:
+        raise ContractError("video poll response does not match requested video_id")
+    result: Dict[str, Any] = {
+        "video_id": response_video_id,
+        "status": VIDEO_STATUS_MAP[normalized_status],
+    }
     if normalized_status == "completed":
         result_url = _first_not_none(
             source.get("result_url"),
