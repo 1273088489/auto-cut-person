@@ -1,12 +1,13 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveTools, run } from "../src/tools.js";
+import { preflightTools, resolveTools, run } from "../src/tools.js";
 
 const COMPONENT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export async function generateFixtures(options = {}) {
   const tools = await resolveTools(options.tools);
+  await preflightTools(tools);
   const root = path.resolve(options.root ?? path.join(COMPONENT_ROOT, ".tmp", "assets"));
   await mkdir(root, { recursive: true });
   await writePpm(path.join(root, "image.ppm"), 640, 360);

@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { writeAssCaptions } from "./captions.js";
 import { readJson, resolveAssetCatalog, validateManifest } from "./manifest.js";
-import { resolveTools, run } from "./tools.js";
+import { preflightTools, resolveTools, run } from "./tools.js";
 
 export async function renderFromFiles({ manifestFile, assetCatalogFile, outputFile, tools: toolOverrides }) {
   const manifest = validateManifest(await readJson(manifestFile));
@@ -16,6 +16,7 @@ export async function render({ manifest, assets, outputFile, tools: toolOverride
   if (path.extname(outputFile).toLowerCase() !== ".mp4") throw new TypeError("renderer output must use the .mp4 extension");
   await validateResolvedAssets(assets, manifest);
   const tools = await resolveTools(toolOverrides);
+  const toolchain = await preflightTools(tools);
   const sources = await validateSourceMedia({ assets, manifest, tools });
   const absoluteOutput = path.resolve(outputFile);
   const workDir = path.join(path.dirname(absoluteOutput), ".renderer-work", manifest.renderId);
@@ -51,6 +52,7 @@ export async function render({ manifest, assets, outputFile, tools: toolOverride
     renderId: manifest.renderId,
     manifestVersion: manifest.schemaVersion,
     template: manifest.template,
+    toolchain,
     sources,
     output: {
       registrationStatus: "pending_registration",
@@ -192,6 +194,7 @@ function buildFilters(manifest, inputs, captionsFile) {
 
 export async function validateOutput({ mediaFile, thumbnailFile, manifest, tools: suppliedTools }) {
   const tools = suppliedTools ?? await resolveTools();
+  await preflightTools(tools);
   const probe = await probeMedia(tools.ffprobe, mediaFile);
   assertOutput(probe.format.format_name.split(",").includes("mp4"), `container format ${probe.format.format_name} is not MP4`);
   const videos = probe.streams.filter((stream) => stream.codec_type === "video");

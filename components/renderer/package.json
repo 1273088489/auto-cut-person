@@ -7,11 +7,9 @@
   "scripts": {
     "test": "node --test --test-isolation=none",
     "fixtures:generate": "node scripts/generate-fixtures.js",
+    "toolchain:install": "node scripts/install-toolchain.js",
+    "verify:toolchain": "node scripts/verify-toolchain.js",
     "verify:fixtures": "node scripts/verify-fixtures.js"
-  },
-  "dependencies": {
-    "@ffmpeg-installer/ffmpeg": "1.1.0",
-    "@ffprobe-installer/ffprobe": "2.1.2"
   },
   "engines": {
     "node": ">=20"

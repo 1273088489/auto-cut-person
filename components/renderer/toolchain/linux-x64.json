@@ -1,0 +1,33 @@
+{
+  "schemaVersion": "1.0",
+  "id": "btbn-n8.1.2-22-g94138f6973-20260717-linux-x64-gpl",
+  "platform": "linux",
+  "arch": "x64",
+  "release": "n8.1.2-22-g94138f6973-20260717",
+  "license": "GPL-3.0-or-later",
+  "source": {
+    "project": "BtbN/FFmpeg-Builds",
+    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-17-13-22/ffmpeg-n8.1.2-22-g94138f6973-linux64-gpl-8.1.tar.xz"
+  },
+  "archive": {
+    "file": "ffmpeg-n8.1.2-22-g94138f6973-linux64-gpl-8.1.tar.xz",
+    "rootDirectory": "ffmpeg-n8.1.2-22-g94138f6973-linux64-gpl-8.1",
+    "bytes": 125611124,
+    "sha256": "ca1b5eb366743fc44a415e1496dd39a8b3266d99d786bd3eb8cbd837452e306e"
+  },
+  "files": {
+    "ffmpeg": {
+      "path": "bin/ffmpeg",
+      "sha256": "b692e950f787a70105d2c3207a9ee66eb7cf80eae35add9a0d0ba32b8d55244c"
+    },
+    "ffprobe": {
+      "path": "bin/ffprobe",
+      "sha256": "139b1bff4867c406b660bc87cb0e15f2d4b62622bb09f506860e5edbee4e1a34"
+    },
+    "license": {
+      "path": "LICENSE.txt",
+      "bytes": 35147,
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+    }
+  }
+}

@@ -15,6 +15,9 @@ for (const name of ["vertical", "square", "landscape"]) {
     outputFile: path.join(outputDir, `${name}.mp4`),
     tools: generated.tools
   });
+  if (result.metadata.toolchain.source !== "pinned" || result.metadata.toolchain.hashesMatched !== true) {
+    throw new Error(`${name} output metadata does not record a hash-verified pinned toolchain`);
+  }
   results.push({
     name,
     outputFile: result.outputFile,

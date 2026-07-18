@@ -23,6 +23,22 @@ SHA-256, media streams, source duration, and every trim bound are checked before
 rendering. Declared source metadata is treated as a receipt hint; actual local
 bytes and `ffprobe` results are authoritative. Outputs are restricted to MP4.
 
+`toolchain/linux-x64.json` pins one matching BtbN FFmpeg/ffprobe archive by
+timestamped release URL, byte size, archive SHA-256, binary SHA-256 values, and
+exact release token. `npm run toolchain:install` verifies those values before
+atomically installing FFmpeg `n8.1.2-22-g94138f6973-20260717` below the ignored
+`.tools/` directory and retains its GPL license file. The pinned default targets
+glibc-based Linux x64, including Ubuntu under WSL2; other platforms must supply
+an equivalently reviewed policy and build.
+
+Every fixture generation and render runs a capability preflight before reading
+media. It requires a matching FFmpeg/ffprobe pair at version 8.1 or newer with
+the same libavformat 62+ build, the GPL/libass/libx264 build flags, all pipeline
+filters (including subtitles and xfade), and H.264/AAC encoders. Environment or
+injected executable overrides must provide both absolute paths and pass the
+same policy. Pinned binaries are re-hashed during every preflight, and spawned
+media processes have bounded runtime and captured output.
+
 ## Local fixture render
 
 The fixtures are synthetic and generated locally. No provider call, API key, or
@@ -31,7 +47,9 @@ user media is used.
 ```bash
 cd components/renderer
 npm install
+npm run toolchain:install
 npm test
+npm run verify:toolchain
 npm run verify:fixtures
 ```
 
@@ -39,8 +57,10 @@ npm run verify:fixtures
 `.tmp/`, renders 9:16, 1:1, and 16:9 outputs, writes thumbnails and metadata,
 checks every output with `ffprobe`, and fully decodes each file with FFmpeg.
 
-The executable lookup order is an injected path, `FFMPEG_PATH` /
-`FFPROBE_PATH`, the project-local static binary package, then `PATH`.
+The resolver uses the installed pinned pair by default and never falls back to
+`PATH`. An injected or `FFMPEG_PATH` / `FFPROBE_PATH` pair is accepted only with
+an audited release token and both expected SHA-256 values (`FFMPEG_RELEASE`,
+`FFMPEG_SHA256`, and `FFPROBE_SHA256`), then must pass the same preflight.
 
 ## CLI
 
