@@ -66,3 +66,9 @@ resource reference, and an unknown resource all return
 `404 RESOURCE_NOT_FOUND` with the same public message and `ErrorResponse` body
 shape and without reason-specific details, so the API does not reveal whether a
 resource exists outside the caller's visible workspace.
+
+Every Control Plane operation declares `400 INVALID_REQUEST` for malformed
+paths, headers, query input, or request bodies. Bearer operations authenticate
+before validating untrusted identity inputs, so missing or invalid credentials
+remain `401 AUTHENTICATION_REQUIRED`; an authenticated caller receives `400`
+for malformed input.

@@ -26,6 +26,7 @@ paths:
       security: []
       responses:
         '200': { description: Process is alive, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Health' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
   /readyz:
     get:
       operationId: readiness
@@ -33,6 +34,7 @@ paths:
       security: []
       responses:
         '200': { description: Dependencies are ready, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Readiness' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '503': { description: A dependency is not ready, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Readiness' } } } }
   /v1/principal:
     get:
@@ -42,6 +44,7 @@ paths:
       x-authorized-subject-types: [user, service]
       responses:
         '200': { description: Authenticated subject and workspace roles, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Principal' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/workspaces:
     post:
@@ -66,6 +69,7 @@ paths:
       x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Projects, content: { application/json: { schema: { allOf: [{ $ref: '../../schemas/v1/control-plane.schema.json#/$defs/List' }, { type: object, properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Project' } } } }] } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -92,6 +96,7 @@ paths:
       x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Revisions, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Revision' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -134,6 +139,7 @@ paths:
       x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Tasks, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -160,6 +166,7 @@ paths:
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/TaskId' }]
       responses:
         '202': { description: Cancellation accepted, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -174,6 +181,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id], properties: { revision_id: { type: string }, render_task_id: { type: string } } } } } }
       responses:
         '201': { description: Approval recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Approval' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -188,6 +196,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id, approval_id], properties: { revision_id: { type: string }, render_task_id: { type: string }, approval_id: { type: string }, profile: { type: string } } } } } }
       responses:
         '202': { description: Export queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -201,6 +210,7 @@ paths:
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ExportId' }]
       responses:
         '200': { description: Export metadata and short-lived private URL, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
