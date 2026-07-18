@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Provider } from "./provider.js";
 import { WorkerError } from "./errors.js";
+import { redactString, sanitize } from "../../contracts/security/v1/sanitizer.mjs";
 
 const STATUS_MAP = Object.freeze({
   queued: "queued",
@@ -38,40 +39,43 @@ export class AgnesVideoProvider extends Provider {
       inputs: request.inputs ?? [],
       options: request.options ?? {}
     });
-    const taskId = requiredString(response?.task_id, "task_id");
-    const videoId = requiredString(response?.video_id, "video_id");
+    const taskId = requiredString(dataField(response, "task_id"), "task_id");
+    const videoId = requiredString(dataField(response, "video_id"), "video_id");
     return { externalJobId: taskId, taskId, videoId };
   }
 
   async status(reference) {
     const videoId = requiredString(reference?.videoId, "video_id");
     const response = await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`);
-    const raw = normalizeStatus(response?.status ?? response?.state);
+    const raw = normalizeStatus(firstDataField(response, ["status", "state"]));
     const state = STATUS_MAP[raw];
     if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider returned an unsupported video state");
-    if (state === "failed") return { state, error: normalizeProviderError(response?.error) };
+    if (state === "failed") return { state, error: normalizeProviderError(dataField(response, "error")) };
     return { state };
   }
 
   async result(reference) {
     const videoId = requiredString(reference?.videoId, "video_id");
     const response = await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`);
-    const raw = normalizeStatus(response?.status ?? response?.state);
+    const raw = normalizeStatus(firstDataField(response, ["status", "state"]));
     if (STATUS_MAP[raw] !== "completed") {
       throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result is not complete");
     }
-    const temporaryUrl = validateTemporaryUrl(response?.result_url ?? response?.video_url ?? response?.url);
+    const temporaryUrl = validateTemporaryUrl(firstDataField(response, ["result_url", "video_url", "url"]));
+    const mimeType = dataField(response, "mime_type");
     return {
       temporaryUrl,
-      mimeType: typeof response?.mime_type === "string" ? response.mime_type : "video/mp4",
-      metadata: sanitizeMetadata(response?.metadata)
+      mimeType: typeof mimeType === "string" ? mimeType : "video/mp4",
+      metadata: sanitizeMetadata(dataField(response, "metadata"))
     };
   }
 
   async cancel(reference) {
     const taskId = requiredString(reference?.taskId, "task_id");
     const response = await this.transport.cancel({ task_id: taskId });
-    return { state: STATUS_MAP[response?.status] ?? "cancelled" };
+    const state = STATUS_MAP[normalizeStatus(dataField(response, "status"))];
+    if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider returned an unsupported cancellation state");
+    return { state };
   }
 
   async verifyWebhook(rawBody, headers = {}) {
@@ -90,21 +94,21 @@ export class AgnesVideoProvider extends Provider {
     } catch (error) {
       throw new WorkerError("INVALID_REQUEST", "Webhook body is not valid JSON", { cause: error });
     }
-    const raw = normalizeStatus(payload.status ?? payload.state);
+    const raw = normalizeStatus(firstDataField(payload, ["status", "state"]));
     const state = STATUS_MAP[raw];
     if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Webhook has an unsupported state");
     return {
-      eventId: requiredString(payload.event_id, "event_id"),
-      externalJobId: requiredString(payload.task_id, "task_id"),
-      videoId: requiredString(payload.video_id, "video_id"),
+      eventId: requiredString(dataField(payload, "event_id"), "event_id"),
+      externalJobId: requiredString(dataField(payload, "task_id"), "task_id"),
+      videoId: requiredString(dataField(payload, "video_id"), "video_id"),
       state,
-      ...(state === "failed" ? { error: normalizeProviderError(payload.error) } : {})
+      ...(state === "failed" ? { error: normalizeProviderError(dataField(payload, "error")) } : {})
     };
   }
 }
 
 function normalizeStatus(value) {
-  return String(value ?? "").trim().toLowerCase().replaceAll(/[-\s]+/g, "_");
+  return typeof value === "string" ? value.trim().toLowerCase().replaceAll(/[-\s]+/g, "_") : "";
 }
 
 function requiredString(value, field) {
@@ -129,24 +133,73 @@ function validateTemporaryUrl(value) {
 }
 
 function normalizeProviderError(error = {}) {
+  const source = providerErrorFields(error);
+  const rawMessage = dataValue(source.message);
+  const rawCode = dataValue(source.code);
+  const retryable = dataValue(source.retryable) === true ||
+    (typeof rawCode === "string" && ["provider_timeout", "rate_limited", "unavailable"].includes(rawCode));
   return {
-    message: typeof error.message === "string" ? error.message.slice(0, 500) : "Provider video generation failed",
-    retryable: error.retryable === true || ["provider_timeout", "rate_limited", "unavailable"].includes(error.code)
+    message: redactString(typeof rawMessage === "string" ? rawMessage : "Provider video generation failed", 500),
+    retryable
   };
 }
 
 function sanitizeMetadata(metadata) {
-  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return {};
-  return Object.fromEntries(Object.entries(metadata).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)));
+  const safe = sanitize(metadata);
+  if (!isPlainObject(safe)) return {};
+  const allowed = new Set(["width", "height", "duration_seconds", "fps", "codec"]);
+  return Object.fromEntries(Object.entries(safe).filter(([key, value]) => allowed.has(key) && ["string", "number", "boolean"].includes(typeof value)));
 }
 
 function header(headers, name) {
-  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name);
-  return entry?.[1];
+  try {
+    if (!isPlainObject(headers)) return undefined;
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(headers))) {
+      if (key.toLowerCase() === name) return dataValue(descriptor);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 function constantTimeEqual(actual, expected) {
   const a = Buffer.from(actual);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function dataValue(descriptor) {
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function providerErrorFields(value) {
+  try {
+    return isPlainObject(value) ? Object.getOwnPropertyDescriptors(value) : {};
+  } catch {
+    return {};
+  }
+}
+
+function dataField(value, field) {
+  if (!value || typeof value !== "object") return undefined;
+  try {
+    return dataValue(Object.getOwnPropertyDescriptor(value, field));
+  } catch {
+    return undefined;
+  }
+}
+
+function firstDataField(value, fields) {
+  for (const field of fields) {
+    const result = dataField(value, field);
+    if (result !== undefined && result !== null) return result;
+  }
+  return undefined;
 }

@@ -2,6 +2,7 @@ import json
 import pathlib
 import sys
 import unittest
+from collections.abc import Mapping
 
 
 ROOT = pathlib.Path(__file__).parents[1]
@@ -18,11 +19,28 @@ from agnes_contract import (  # noqa: E402
     validate_provider_url,
     video_poll_path,
 )
+from sanitizer import SANITIZER_POLICY, sanitize  # noqa: E402
+
+
+SECURITY_FIXTURES = ROOT.parent / "contracts" / "security" / "v1" / "canary-fixtures.json"
 
 
 def fixture(name):
     with (ROOT / "fixtures" / name).open(encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def materialize(value, fixtures, canary):
+    if isinstance(value, str):
+        result = value.replace(fixtures["placeholder"], canary)
+        for placeholder, fragments in fixtures.get("synthetic_value_fragments", {}).items():
+            result = result.replace(placeholder, "".join(fragments).replace(fixtures["placeholder"], canary))
+        return result
+    if isinstance(value, list):
+        return [materialize(item, fixtures, canary) for item in value]
+    if isinstance(value, dict):
+        return {key: materialize(item, fixtures, canary) for key, item in value.items()}
+    return value
 
 
 class AgnesContractTests(unittest.TestCase):
@@ -48,7 +66,8 @@ class AgnesContractTests(unittest.TestCase):
         self.assertEqual(completed, {"status": "succeeded", "result_url": "https://provider.invalid/fixtures/video-001.mp4"})
         failed = normalize_video_status(fixture("video.poll.failed.json"))
         self.assertEqual(failed["status"], "failed")
-        self.assertFalse(failed["error"]["retryable"])
+        self.assertEqual(failed["error"]["code"], "PROVIDER_TIMEOUT")
+        self.assertTrue(failed["error"]["retryable"])
 
     def test_nested_poll_response_and_status_aliases(self):
         completed = normalize_video_status(
@@ -84,10 +103,73 @@ class AgnesContractTests(unittest.TestCase):
     def test_errors_are_normalized_and_redacted(self):
         payload = fixture("error.rate-limit.json")["error"]
         result = normalize_error(payload, provider_status=429)
-        self.assertEqual(result["code"], "rate_limit_error")
+        self.assertEqual(result["code"], "RATE_LIMITED")
         self.assertTrue(result["retryable"])
+        self.assertNotIn("provider_status", result)
         self.assertNotIn("api_key", result)
         self.assertNotIn("raw", result)
+        rejected = normalize_error({"message": "upstream credentials rejected"}, provider_status=401)
+        self.assertEqual(rejected["code"], "PROVIDER_REJECTED")
+        self.assertEqual(rejected["message"], "Provider request was rejected")
+        self.assertFalse(rejected["retryable"])
+        unavailable = normalize_error(
+            {"message": "upstream credentials unavailable", "retryable": True},
+            provider_status=403,
+        )
+        self.assertEqual(unavailable["code"], "PROVIDER_UNAVAILABLE")
+        self.assertEqual(unavailable["message"], "Provider request was rejected")
+        self.assertTrue(unavailable["retryable"])
+        self.assertNotIn("provider_status", unavailable)
+
+    def test_shared_security_fixtures_match_python_sanitizer(self):
+        cases = json.loads(SECURITY_FIXTURES.read_text(encoding="utf-8"))
+        canary = "".join(cases["canary_fragments"])
+        for case in cases["cases"]:
+            with self.subTest(case=case["name"]):
+                actual = sanitize(materialize(case["input"], cases, canary))
+                self.assertEqual(actual, case["expected"])
+                self.assertNotIn(canary, json.dumps(actual))
+
+    def test_audit_canary_reproduction_is_a_negative_regression(self):
+        canary = "".join(["SENSITIVE_", "CANARY"])
+        result = normalize_error(
+            {
+                "message": "token=" + canary,
+                "headers": {"Authorization": "Bearer " + canary},
+                "raw": {"password": canary},
+            }
+        )
+        self.assertEqual(set(result), {"code", "message", "retryable"})
+        self.assertEqual(result["code"], "PROVIDER_REJECTED")
+        self.assertNotIn(canary, json.dumps(result))
+        standalone = normalize_error({"message": canary})
+        self.assertNotIn(canary, json.dumps(standalone))
+
+    def test_sanitizer_bounds_cycles_and_conversion_hooks(self):
+        cycle = {}
+        cycle["self"] = cycle
+        self.assertEqual(sanitize(cycle)["self"], SANITIZER_POLICY["markers"]["cycle"])
+        deep = {}
+        cursor = deep
+        for _ in range(SANITIZER_POLICY["limits"]["max_depth"] + 2):
+            cursor["next"] = {}
+            cursor = cursor["next"]
+        self.assertIn(SANITIZER_POLICY["markers"]["depth"], json.dumps(sanitize(deep)))
+
+        class ConversionTrap:
+            called = False
+
+            def __str__(self):
+                self.called = True
+                raise AssertionError("custom conversion must not run")
+
+        trap = ConversionTrap()
+        self.assertEqual(sanitize(trap), SANITIZER_POLICY["markers"]["non_plain"])
+        self.assertFalse(trap.called)
+        self.assertEqual(
+            sanitize("https://provider.invalid:bad/path?token=value"),
+            "[REDACTED-URL]",
+        )
 
     def test_invalid_shapes_fail_closed(self):
         with self.assertRaises(ContractError):
@@ -96,6 +178,65 @@ class AgnesContractTests(unittest.TestCase):
             normalize_video_status({"status": "completed"})
         with self.assertRaises(ContractError):
             build_video_request(" ")
+
+    def test_hostile_mappings_and_status_conversion_hooks_fail_closed(self):
+        class HostileMapping(Mapping):
+            called = False
+
+            def __getitem__(self, key):
+                self.called = True
+                raise AssertionError("mapping access must not run")
+
+            def __iter__(self):
+                self.called = True
+                raise AssertionError("mapping iteration must not run")
+
+            def __len__(self):
+                self.called = True
+                raise AssertionError("mapping length must not run")
+
+            def get(self, key, default=None):
+                self.called = True
+                raise AssertionError("mapping get must not run")
+
+        class HostileDict(dict):
+            called = False
+
+            def get(self, key, default=None):
+                self.called = True
+                raise AssertionError("dict subclass get must not run")
+
+        for hostile in (HostileMapping(), HostileDict()):
+            with self.subTest(hostile=type(hostile).__name__):
+                with self.assertRaises(ContractError):
+                    normalize_video_status(hostile)
+                with self.assertRaises(ContractError):
+                    parse_video_submission(hostile)
+                normalized = normalize_error(hostile)
+                self.assertEqual(normalized["code"], "PROVIDER_REJECTED")
+                self.assertFalse(hostile.called)
+
+        nested = HostileMapping()
+        with self.assertRaises(ContractError):
+            normalize_video_status({"data": nested})
+        self.assertFalse(nested.called)
+
+        failed_error = HostileMapping()
+        failed = normalize_video_status({"status": "failed", "error": failed_error})
+        self.assertEqual(failed["error"]["code"], "PROVIDER_REJECTED")
+        self.assertFalse(failed_error.called)
+
+        class ConversionTrap:
+            called = False
+
+            def __str__(self):
+                self.called = True
+                raise AssertionError("status conversion must not run")
+
+        status = ConversionTrap()
+        with self.assertRaises(ContractError):
+            normalize_video_status({"status": status})
+        self.assertFalse(status.called)
 
     def test_provider_urls_reject_ssrf_targets(self):
         for value in (

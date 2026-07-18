@@ -5,12 +5,30 @@ import {
   TERMINAL_TASK_STATES,
   createTaskReference
 } from "./contracts.js";
+import {
+  SANITIZER_POLICY,
+  redactString,
+  sanitize,
+  sanitizeErrorContract
+} from "../../contracts/security/v1/sanitizer.mjs";
+
+const PUBLIC_ERROR_CODES = new Set(SANITIZER_POLICY.public_error_codes);
+const TASK_DETAIL_FIELDS = new Set(["code", "message", "retryable", "stage", "operation", "attempt", "provider_status", "request_id"]);
 
 export class ControlPlaneError extends Error {
   constructor(message, code) {
     super(message);
     this.name = "ControlPlaneError";
     this.code = code;
+  }
+
+  toContract() {
+    const publicCode = {
+      WORKSPACE_ACCESS_DENIED: "PERMISSION_DENIED",
+      VALIDATION_ERROR: "INVALID_REQUEST",
+      CONFLICT: "INVALID_REQUEST"
+    }[this.code] ?? "INTERNAL_ERROR";
+    return sanitizeErrorContract({ code: publicCode, message: this.message, retryable: false });
   }
 }
 
@@ -87,7 +105,7 @@ export class ControlPlane {
       action,
       entityType,
       entityId,
-      metadata: clone(metadata),
+      metadata: sanitize(metadata),
       createdAt: this.clock()
     });
   }
@@ -250,7 +268,7 @@ export class ControlPlane {
     const task = this.tasks.get(required(taskId, "taskId"));
     if (!task) return null;
     this._workspace(actor, task.workspaceId);
-    return clone(task);
+    return taskForApi(task);
   }
 
   updateTaskStatus(actor, taskId, nextState, { source = "control-plane", detail = null } = {}) {
@@ -264,11 +282,13 @@ export class ControlPlane {
     if (task.status !== nextState && !TASK_STATE_TRANSITIONS[task.status].has(nextState)) {
       throw new ConflictError(`invalid task transition: ${task.status} -> ${nextState}`);
     }
+    const safeSource = redactString(required(source, "source"), 128);
+    const safeDetail = projectTaskDetail(detail);
     task.status = nextState;
-    task.statusReference = { state: nextState, source: required(source, "source"), detail, updatedAt: this.clock() };
+    task.statusReference = { state: nextState, source: safeSource, detail: safeDetail, updatedAt: this.clock() };
     task.updatedAt = this.clock();
-    this._record(actor, task.workspaceId, `task.${nextState}`, "task", task.id, { source, detail });
-    return clone(task);
+    this._record(actor, task.workspaceId, `task.${nextState}`, "task", task.id, { source: safeSource, detail: safeDetail });
+    return taskForApi(task);
   }
 
   taskReference(actor, taskId) {
@@ -299,13 +319,49 @@ export class ControlPlane {
 
   listAuditRecords(actor, workspaceId) {
     this._workspace(actor, required(workspaceId, "workspaceId"));
-    return clone(this.auditRecords.filter((record) => record.workspaceId === workspaceId));
+    return this.auditRecords
+      .filter((record) => record.workspaceId === workspaceId)
+      .map((record) => sanitize(record));
   }
 
   listUsageReferences(actor, workspaceId) {
     this._workspace(actor, required(workspaceId, "workspaceId"));
     return clone(this.usageReferences.filter((record) => record.workspaceId === workspaceId));
   }
+}
+
+function taskForApi(task) {
+  const result = clone(task);
+  if (result.statusReference && Object.hasOwn(result.statusReference, "detail")) {
+    result.statusReference.detail = projectTaskDetail(result.statusReference.detail);
+  }
+  return result;
+}
+
+function projectTaskDetail(detail) {
+  if (detail === null || detail === undefined) return null;
+  if (typeof detail === "string") return { message: redactString(detail, 500) };
+  const safe = sanitize(detail);
+  if (!isPlainObject(safe)) return null;
+  const nestedError = isPlainObject(safe.error) ? safe.error : {};
+  const nestedDetails = isPlainObject(nestedError.details) ? nestedError.details : {};
+  const candidates = { ...nestedDetails, ...nestedError, ...safe };
+  const result = {};
+  for (const field of TASK_DETAIL_FIELDS) {
+    const value = candidates[field];
+    if (field === "code" && typeof value === "string" && PUBLIC_ERROR_CODES.has(value)) result.code = value;
+    else if (field === "message" && typeof value === "string") result.message = redactString(value, 500);
+    else if (field === "retryable" && typeof value === "boolean") result.retryable = value;
+    else if (["stage", "operation", "request_id"].includes(field) && typeof value === "string") result[field] = redactString(value, field === "request_id" ? 128 : 500);
+    else if (["attempt", "provider_status"].includes(field) && typeof value === "number" && Number.isFinite(value)) result[field] = value;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 export { TASK_STATES, TERMINAL_TASK_STATES };

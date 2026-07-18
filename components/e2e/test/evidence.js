@@ -33,7 +33,10 @@ function message(context, actual) {
 function walk(value, path, context) {
   if (value && typeof value === "object") {
     for (const [key, child] of Object.entries(value)) {
-      assert.doesNotMatch(key, /^(api[_-]?key|secret|password|authorization|access[_-]?token|result[_-]?url|signed[_-]?url)$/i, message(context, `sensitive field at ${[...path, key].join(".")}`));
+      if (/^(api[_-]?key|secret|password|authorization|access[_-]?token|result[_-]?url|signed[_-]?url)$/i.test(key)) {
+        assert.equal(child, "[REDACTED]", message(context, `unredacted sensitive field at ${[...path, key].join(".")}`));
+        continue;
+      }
       walk(child, [...path, key], context);
     }
     return;

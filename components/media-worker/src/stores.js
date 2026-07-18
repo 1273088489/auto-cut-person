@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { sanitizeErrorContract } from "../../contracts/security/v1/sanitizer.mjs";
 import { exponentialBackoff } from "./backoff.js";
 
 const TERMINAL_STATES = new Set(["succeeded", "failed", "cancelled", "expired"]);
@@ -412,11 +413,7 @@ function sortObject(value) {
 
 function sanitizeQueueError(error) {
   if (!error) return null;
-  return {
-    code: typeof error.code === "string" ? error.code : "INTERNAL_ERROR",
-    message: typeof error.message === "string" ? error.message.replace(/https?:\/\/\S+/gi, "[redacted-url]").slice(0, 500) : "Queue processing failed",
-    retryable: error.retryable === true
-  };
+  return sanitizeErrorContract(error, "Queue processing failed");
 }
 
 function toIso(value) {

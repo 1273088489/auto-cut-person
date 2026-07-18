@@ -43,6 +43,78 @@ test("Agnes requires an explicitly injected webhook secret", () => {
   );
 });
 
+test("provider failure messages redact the audit canary before normalization", async () => {
+  const canary = ["SENSITIVE_", "CANARY"].join("");
+  const transport = new FixtureAgnesTransport({
+    polls: [{
+      status: "failed",
+      error: {
+        code: "provider_timeout",
+        message: "token=" + canary,
+        headers: { Authorization: "Bearer " + canary },
+        raw: { password: canary }
+      }
+    }]
+  });
+  const provider = new AgnesVideoProvider({ transport, webhookSecret: ["synthetic-test-", "secret"].join("") });
+  const result = await provider.status({ videoId: "video-fixture-001" });
+  assert.deepEqual(Object.keys(result.error).sort(), ["message", "retryable"]);
+  assert.equal(result.error.retryable, true);
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(canary));
+});
+
+test("provider error accessors and hostile objects fail closed", async () => {
+  let getterCalled = false;
+  const hostile = new Proxy({}, { getPrototypeOf() { throw new Error("prototype trap"); } });
+  const provider = new AgnesVideoProvider({
+    transport: { async poll() { return { status: "failed", error: hostile }; } },
+    webhookSecret: ["synthetic-test-", "secret"].join("")
+  });
+  const accessor = {};
+  Object.defineProperty(accessor, "message", { get() { getterCalled = true; return "unsafe"; } });
+  const accessorProvider = new AgnesVideoProvider({
+    transport: { async poll() { return { status: "failed", error: accessor }; } },
+    webhookSecret: ["synthetic-test-", "secret"].join("")
+  });
+  assert.deepEqual((await provider.status({ videoId: "video-fixture-001" })).error, {
+    message: "Provider video generation failed",
+    retryable: false
+  });
+  assert.deepEqual((await accessorProvider.status({ videoId: "video-fixture-001" })).error, {
+    message: "Provider video generation failed",
+    retryable: false
+  });
+  assert.equal(getterCalled, false);
+});
+
+test("outer responses and status conversion hooks fail closed", async () => {
+  let getterCalled = false;
+  let toStringCalled = false;
+  const responses = [
+    new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("descriptor trap"); } }),
+    Object.defineProperty({}, "status", { get() { getterCalled = true; return "failed"; } }),
+    { status: { toString() { toStringCalled = true; return "failed"; } } }
+  ];
+  for (const response of responses) {
+    const provider = new AgnesVideoProvider({
+      transport: { async poll() { return response; } },
+      webhookSecret: ["synthetic-test-", "secret"].join("")
+    });
+    await assert.rejects(provider.status({ videoId: "video-fixture-001" }), { code: "OUTPUT_VALIDATION_FAILED" });
+  }
+  assert.equal(getterCalled, false);
+  assert.equal(toStringCalled, false);
+});
+
+test("hostile webhook headers fail as authentication errors without escaping traps", async () => {
+  const provider = new AgnesVideoProvider({
+    transport: {},
+    webhookSecret: ["synthetic-test-", "secret"].join("")
+  });
+  const headers = new Proxy({}, { getPrototypeOf() { throw new Error("prototype trap"); } });
+  await assert.rejects(provider.verifyWebhook(Buffer.from("{}"), headers), { code: "AUTHENTICATION_FAILED" });
+});
+
 test("webhook signature is checked against the original bytes before JSON parsing", async () => {
   const secret = "synthetic-test-secret";
   const transport = new FixtureAgnesTransport({});
