@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://auto-cut.invalid/renderer/schemas/v1/render-manifest.schema.json",
+  "title": "Render Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "renderId", "template", "output", "scenes", "captions", "audio", "thumbnail"],
+  "properties": {
+    "schemaVersion": { "const": "1.0" },
+    "renderId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{2,63}$" },
+    "template": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["templateId", "revision"],
+      "properties": {
+        "templateId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aspectRatio", "width", "height", "fps", "durationMs", "videoCodec", "pixelFormat", "audioCodec", "audioSampleRate", "audioChannels"],
+      "properties": {
+        "aspectRatio": { "enum": ["9:16", "1:1", "16:9"] },
+        "width": { "type": "integer", "minimum": 2, "multipleOf": 2 },
+        "height": { "type": "integer", "minimum": 2, "multipleOf": 2 },
+        "fps": { "const": 30 },
+        "durationMs": { "type": "integer", "minimum": 1 },
+        "videoCodec": { "const": "h264" },
+        "pixelFormat": { "const": "yuv420p" },
+        "audioCodec": { "const": "aac" },
+        "audioSampleRate": { "const": 48000 },
+        "audioChannels": { "const": 2 }
+      }
+    },
+    "scenes": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/scene" }
+    },
+    "captions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/caption" }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["targetLufs", "truePeakDb", "voice", "music"],
+      "properties": {
+        "targetLufs": { "type": "number", "minimum": -24, "maximum": -12 },
+        "truePeakDb": { "type": "number", "minimum": -3, "maximum": -1 },
+        "voice": { "type": "array", "items": { "$ref": "#/$defs/audioClip" } },
+        "music": { "type": "array", "items": { "$ref": "#/$defs/audioClip" } }
+      }
+    },
+    "thumbnail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["atMs", "width", "height", "format"],
+      "properties": {
+        "atMs": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 2 },
+        "height": { "type": "integer", "minimum": 2 },
+        "format": { "const": "jpeg" }
+      }
+    }
+  },
+  "$defs": {
+    "range": {
+      "type": "object",
+      "required": ["startMs", "endMs"],
+      "properties": {
+        "startMs": { "type": "integer", "minimum": 0 },
+        "endMs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sceneId", "assetId", "startMs", "endMs", "trimStartMs", "fit", "focalPoint", "safeArea", "transition"],
+      "properties": {
+        "sceneId": { "type": "string", "minLength": 1 },
+        "assetId": { "type": "string", "minLength": 1 },
+        "startMs": { "type": "integer", "minimum": 0 },
+        "endMs": { "type": "integer", "minimum": 1 },
+        "trimStartMs": { "type": "integer", "minimum": 0 },
+        "fit": { "enum": ["cover", "contain"] },
+        "focalPoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y"],
+          "properties": {
+            "x": { "type": "number", "minimum": 0, "maximum": 1 },
+            "y": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "safeArea": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["top", "right", "bottom", "left"],
+          "properties": {
+            "top": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "right": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "bottom": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "left": { "type": "number", "minimum": 0, "maximum": 0.5 }
+          }
+        },
+        "transition": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "durationMs"],
+          "properties": {
+            "type": { "enum": ["cut", "crossfade"] },
+            "durationMs": { "type": "integer", "minimum": 0, "maximum": 1000 }
+          }
+        }
+      }
+    },
+    "caption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startMs", "endMs", "text"],
+      "properties": {
+        "startMs": { "type": "integer", "minimum": 0 },
+        "endMs": { "type": "integer", "minimum": 1 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 160 }
+      }
+    },
+    "audioClip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assetId", "startMs", "endMs", "trimStartMs", "gainDb"],
+      "properties": {
+        "assetId": { "type": "string", "minLength": 1 },
+        "startMs": { "type": "integer", "minimum": 0 },
+        "endMs": { "type": "integer", "minimum": 1 },
+        "trimStartMs": { "type": "integer", "minimum": 0 },
+        "gainDb": { "type": "number", "minimum": -60, "maximum": 12 }
+      }
+    }
+  }
+}

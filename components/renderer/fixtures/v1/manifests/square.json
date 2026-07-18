@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0",
+  "renderId": "fixture-square",
+  "template": { "templateId": "merchant-offer-basic", "revision": 1 },
+  "output": { "aspectRatio": "1:1", "width": 480, "height": 480, "fps": 30, "durationMs": 4000, "videoCodec": "h264", "pixelFormat": "yuv420p", "audioCodec": "aac", "audioSampleRate": 48000, "audioChannels": 2 },
+  "scenes": [
+    { "sceneId": "opening", "assetId": "fixture-image", "startMs": 0, "endMs": 2200, "trimStartMs": 0, "fit": "contain", "focalPoint": { "x": 0.5, "y": 0.5 }, "safeArea": { "top": 0.08, "right": 0.08, "bottom": 0.14, "left": 0.08 }, "transition": { "type": "cut", "durationMs": 0 } },
+    { "sceneId": "offer", "assetId": "fixture-video", "startMs": 1800, "endMs": 4000, "trimStartMs": 200, "fit": "cover", "focalPoint": { "x": 0.5, "y": 0.5 }, "safeArea": { "top": 0.08, "right": 0.08, "bottom": 0.14, "left": 0.08 }, "transition": { "type": "crossfade", "durationMs": 400 } }
+  ],
+  "captions": [
+    { "startMs": 250, "endMs": 1700, "text": "Fresh fixture offer" },
+    { "startMs": 2100, "endMs": 3600, "text": "Local render only" }
+  ],
+  "audio": { "targetLufs": -16, "truePeakDb": -1.5, "voice": [{ "assetId": "fixture-voice", "startMs": 0, "endMs": 4000, "trimStartMs": 0, "gainDb": -3 }], "music": [{ "assetId": "fixture-music", "startMs": 0, "endMs": 4000, "trimStartMs": 0, "gainDb": -18 }] },
+  "thumbnail": { "atMs": 1500, "width": 240, "height": 240, "format": "jpeg" }
+}
