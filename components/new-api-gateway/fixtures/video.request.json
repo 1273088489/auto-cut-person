@@ -1,0 +1,6 @@
+{
+  "model": "agnes-video-v2",
+  "prompt": "A synthetic vertical storefront promotion",
+  "image_url": "https://provider.invalid/fixtures/source-001.png",
+  "duration": 5
+}

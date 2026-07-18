@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+!.env.mock.example
+.runtime/
 
 # Python test and bytecode output.
 __pycache__/

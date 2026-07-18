@@ -9,13 +9,15 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 
-POLICY_PATH = (
+REPOSITORY_POLICY_PATH = (
     Path(__file__).resolve().parents[2]
     / "contracts"
     / "security"
     / "v1"
     / "sanitizer-policy.json"
 )
+CONTAINER_POLICY_PATH = Path(__file__).resolve().parents[1] / "config" / "sanitizer-policy.json"
+POLICY_PATH = REPOSITORY_POLICY_PATH if REPOSITORY_POLICY_PATH.is_file() else CONTAINER_POLICY_PATH
 with POLICY_PATH.open(encoding="utf-8") as handle:
     SANITIZER_POLICY = json.load(handle)
 

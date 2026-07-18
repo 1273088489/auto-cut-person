@@ -1,0 +1,7 @@
+.runtime/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+tests/
+.git/

@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "release": {
+    "version": "v0.8.4.2",
+    "image": "calciumion/new-api:v0.8.4.2@sha256:12c9737a7359a6f275b8b1c019bdb1f90f206bb85f8d74004efa4a7effe332ea",
+    "source_repository": "https://github.com/QuantumNous/new-api",
+    "source_commit": "2a1ed607380b34bd9a95572fd3aa3ccda9596d10",
+    "source_license": "Apache-2.0",
+    "source_license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "health_path": "/api/status",
+    "channel_api_path": "/api/channel/"
+  },
+  "aliases": {
+    "agnes-2.0-flash": {
+      "kind": "llm",
+      "upstream_model": "Agnes-2.0-Flash"
+    },
+    "agnes-image-2.0-flash": {
+      "kind": "image",
+      "upstream_model": "Agnes-Image-2.0-Flash"
+    },
+    "agnes-video-v2": {
+      "kind": "video",
+      "upstream_model": "Agnes-Video-V2.0"
+    }
+  },
+  "channels": [
+    {
+      "id": "agnes-llm",
+      "name": "auto-cut-agnes-llm",
+      "tag": "auto-cut-managed-agnes-llm",
+      "type": 1,
+      "base_url_env": "AGNES_LLM_IMAGE_BASE_URL",
+      "models": ["agnes-2.0-flash"],
+      "model_mapping": {
+        "agnes-2.0-flash": "Agnes-2.0-Flash"
+      },
+      "group": "default",
+      "status": 1,
+      "weight": 0,
+      "priority": 0,
+      "auto_ban": 0,
+      "request": {
+        "protocol": "openai-chat-completions",
+        "endpoint": "/v1/chat/completions"
+      }
+    },
+    {
+      "id": "agnes-image",
+      "name": "auto-cut-agnes-image",
+      "tag": "auto-cut-managed-agnes-image",
+      "type": 1,
+      "base_url_env": "AGNES_LLM_IMAGE_BASE_URL",
+      "models": ["agnes-image-2.0-flash"],
+      "model_mapping": {
+        "agnes-image-2.0-flash": "Agnes-Image-2.0-Flash"
+      },
+      "group": "default",
+      "status": 1,
+      "weight": 0,
+      "priority": 0,
+      "auto_ban": 0,
+      "request": {
+        "protocol": "openai-images",
+        "endpoint": "/v1/images/generations",
+        "extra_body": {
+          "response_format": "url"
+        }
+      }
+    }
+  ],
+  "video_adapter": {
+    "submit_endpoint": "/v1/videos",
+    "poll_endpoint": "/agnesapi?video_id={video_id}",
+    "result_endpoint": "/agnesapi?video_id={video_id}",
+    "request": {
+      "protocol": "agnes-video-task",
+      "image_url_requires_https": true
+    }
+  }
+}
