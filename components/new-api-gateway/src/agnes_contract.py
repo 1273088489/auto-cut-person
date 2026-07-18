@@ -12,6 +12,8 @@ from typing import Any, Dict, Mapping, Optional
 import ipaddress
 from urllib.parse import quote, urlsplit
 
+from sanitizer import redact_string, sanitize_error_contract
+
 
 VIDEO_STATUS_MAP = {
     "queued": "queued",
@@ -30,17 +32,13 @@ class NormalizedError:
     code: str
     message: str
     retryable: bool
-    provider_status: Optional[int] = None
 
     def as_dict(self) -> Dict[str, Any]:
-        result: Dict[str, Any] = {
+        return {
             "code": self.code,
             "message": self.message,
             "retryable": self.retryable,
         }
-        if self.provider_status is not None:
-            result["provider_status"] = self.provider_status
-        return result
 
 
 def build_chat_request(
@@ -139,12 +137,12 @@ def validate_provider_url(value: str) -> str:
 
 def parse_video_submission(payload: Mapping[str, Any]) -> Dict[str, str]:
     """Extract both IDs returned by Agnes' video submission response."""
-    if not isinstance(payload, Mapping):
-        raise ContractError("video submission must be an object")
+    if type(payload) is not dict:
+        raise ContractError("video submission must be a plain object")
     data = payload.get("data")
-    source: Mapping[str, Any] = data if isinstance(data, Mapping) else payload
-    task_id = source.get("task_id") or payload.get("task_id")
-    video_id = source.get("video_id") or payload.get("video_id")
+    source: Mapping[str, Any] = data if type(data) is dict else payload
+    task_id = _first_not_none(source.get("task_id"), payload.get("task_id"))
+    video_id = _first_not_none(source.get("video_id"), payload.get("video_id"))
     if not isinstance(task_id, str) or not task_id.strip():
         raise ContractError("video submission is missing task_id")
     if not isinstance(video_id, str) or not video_id.strip():
@@ -161,13 +159,13 @@ def video_poll_path(video_id: str) -> str:
 
 def normalize_video_status(payload: Mapping[str, Any]) -> Dict[str, Any]:
     """Map Agnes status/result fields to the internal job state contract."""
-    if not isinstance(payload, Mapping):
-        raise ContractError("video poll response must be an object")
+    if type(payload) is not dict:
+        raise ContractError("video poll response must be a plain object")
     # New API custom channels may wrap provider fields in ``data``. Keep root
     # fallbacks for the flat shape used by older Agnes responses.
     data = payload.get("data")
-    source: Mapping[str, Any] = data if isinstance(data, Mapping) else payload
-    raw_status = source.get("status") or source.get("state") or payload.get("status")
+    source: Mapping[str, Any] = data if type(data) is dict else payload
+    raw_status = _first_not_none(source.get("status"), source.get("state"), payload.get("status"))
     if not isinstance(raw_status, str):
         raise ContractError("unsupported video status")
     normalized_status = raw_status.strip().lower().replace("-", "_").replace(" ", "_")
@@ -180,27 +178,56 @@ def normalize_video_status(payload: Mapping[str, Any]) -> Dict[str, Any]:
         raise ContractError("unsupported video status")
     result: Dict[str, Any] = {"status": VIDEO_STATUS_MAP[normalized_status]}
     if normalized_status == "completed":
-        result_url = (
-            source.get("result_url")
-            or source.get("video_url")
-            or source.get("url")
-            or payload.get("result_url")
-            or payload.get("video_url")
+        result_url = _first_not_none(
+            source.get("result_url"),
+            source.get("video_url"),
+            source.get("url"),
+            payload.get("result_url"),
+            payload.get("video_url"),
         )
         if not isinstance(result_url, str) or not result_url:
             raise ContractError("completed video is missing result URL")
         result["result_url"] = validate_provider_url(result_url)
     if normalized_status == "failed":
-        error = source.get("error") or payload.get("error")
+        error = _first_not_none(source.get("error"), payload.get("error"))
         result["error"] = normalize_error(error if isinstance(error, Mapping) else source)
     return result
 
 
 def normalize_error(payload: Mapping[str, Any], provider_status: Optional[int] = None) -> Dict[str, Any]:
     """Normalize an upstream error without copying secrets or raw payloads."""
-    raw_code = payload.get("code") or payload.get("type") or "provider_error"
-    raw_message = payload.get("message") or payload.get("error") or "Provider request failed"
-    code = str(raw_code)[:80]
-    message = str(raw_message)[:500]
-    retryable = provider_status in (408, 409, 425, 429) or (provider_status is not None and provider_status >= 500)
-    return NormalizedError(code, message, retryable, provider_status).as_dict()
+    source = payload if type(payload) is dict else {}
+    raw_code = _first_not_none(source.get("code"), source.get("type"))
+    raw_message = _first_not_none(source.get("message"), source.get("error"))
+    retryable_hint = source.get("retryable") is True
+    code, retryable, fallback = _public_provider_error(raw_code, provider_status, retryable_hint)
+    message = (
+        fallback
+        if provider_status in {401, 403}
+        else redact_string(raw_message, 500) if isinstance(raw_message, str) else fallback
+    )
+    return sanitize_error_contract(NormalizedError(code, message or fallback, retryable).as_dict(), fallback)
+
+
+def _public_provider_error(raw_code: Any, provider_status: Optional[int], retryable_hint: bool) -> tuple[str, bool, str]:
+    normalized = raw_code.strip().lower().replace("-", "_").replace(" ", "_") if isinstance(raw_code, str) else ""
+    if provider_status == 429 or normalized in {"rate_limit", "rate_limited", "rate_limit_error"}:
+        return "RATE_LIMITED", True, "Provider rate limit was reached"
+    if provider_status == 408 or normalized in {"provider_timeout", "timeout", "timeout_error"}:
+        return "PROVIDER_TIMEOUT", True, "Provider operation timed out"
+    if provider_status in {401, 403}:
+        if retryable_hint:
+            return "PROVIDER_UNAVAILABLE", True, "Provider request was rejected"
+        return "PROVIDER_REJECTED", False, "Provider request was rejected"
+    if provider_status in {409, 425} or (provider_status is not None and provider_status >= 500):
+        return "PROVIDER_UNAVAILABLE", True, "Provider is unavailable"
+    if retryable_hint or normalized in {"unavailable", "temporarily_unavailable"}:
+        return "PROVIDER_UNAVAILABLE", True, "Provider is unavailable"
+    return "PROVIDER_REJECTED", False, "Provider rejected the request"
+
+
+def _first_not_none(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None

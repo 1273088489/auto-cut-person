@@ -64,3 +64,64 @@ test("audit and usage references remain workspace scoped", () => {
   assert.equal(cp.listAuditRecords(member, workspace.id).length > 0, true);
   assert.throws(() => cp.listAuditRecords(outsider, workspace.id), UnauthorizedError);
 });
+
+test("task API and audit boundaries sanitize nested error diagnostics", () => {
+  const { cp, owner, workspace } = setup();
+  const canary = ["SENSITIVE_", "CANARY"].join("");
+  const task = cp.createTask(owner, { workspaceId: workspace.id, type: "render", idempotencyKey: "sanitized" });
+  const updated = cp.updateTaskStatus(owner, task.id, "running", {
+    source: "internal-worker",
+    detail: {
+      message: "token=" + canary,
+      password: canary,
+      headers: {
+        Authorization: "Bearer " + canary,
+        "Content-Type": "application/json",
+        "X-Correlation-Id": "correlation-fixture-001"
+      },
+      nested: [{ access_token: canary }]
+    }
+  });
+  assert.doesNotMatch(JSON.stringify(updated), new RegExp(canary));
+  assert.deepEqual(updated.statusReference.detail, { message: "token=[REDACTED]" });
+
+  const apiTask = cp.getTask(owner, task.id);
+  const audit = cp.listAuditRecords(owner, workspace.id);
+  assert.doesNotMatch(JSON.stringify({ apiTask, audit }), new RegExp(canary));
+  assert.deepEqual(audit.at(-1).metadata.detail, { message: "token=[REDACTED]" });
+  for (const value of [apiTask.statusReference.detail, audit.at(-1).metadata.detail]) {
+    assert.equal(Object.hasOwn(value, "raw"), false);
+    assert.equal(Object.hasOwn(value, "nested"), false);
+    assert.equal(Object.hasOwn(value, "headers"), false);
+    assert.equal(Object.hasOwn(value, "password"), false);
+  }
+});
+
+test("control-plane API errors project to the public error allowlist", () => {
+  const canary = ["SENSITIVE_", "CANARY"].join("");
+  const error = new ValidationError("password=" + canary);
+  assert.deepEqual(error.toContract(), {
+    code: "INVALID_REQUEST",
+    message: "password=[REDACTED]",
+    retryable: false
+  });
+});
+
+test("audit listing preserves count and order beyond sanitizer collection limits", () => {
+  const { cp, owner, workspace } = setup();
+  const canary = ["SENSITIVE_", "CANARY"].join("");
+  const expectedIds = [];
+  for (let index = 0; index < 300; index += 1) {
+    const entityId = `probe-${String(index).padStart(3, "0")}`;
+    expectedIds.push(entityId);
+    cp._record(owner, workspace.id, "security.probe", "probe", entityId, {
+      message: index === 299 ? "token=" + canary : `safe-${index}`
+    });
+  }
+  const records = cp.listAuditRecords(owner, workspace.id);
+  const probes = records.filter((record) => record.action === "security.probe");
+  assert.equal(probes.length, 300);
+  assert.deepEqual(probes.map((record) => record.entityId), expectedIds);
+  assert.equal(probes.at(-1).metadata.message, "token=[REDACTED]");
+  assert.doesNotMatch(JSON.stringify(probes), new RegExp(canary));
+});

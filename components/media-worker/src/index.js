@@ -10,3 +10,4 @@ export {
   InMemoryWebhookInbox
 } from "./stores.js";
 export { MediaWorker, assertSafeProviderUrl } from "./worker.js";
+export { sanitize, sanitizeErrorContract, sanitizeForLog } from "../../contracts/security/v1/sanitizer.mjs";

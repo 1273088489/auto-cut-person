@@ -1,0 +1,67 @@
+{
+  "version": "1.0.0",
+  "canary_fragments": ["SENSITIVE_", "CANARY"],
+  "placeholder": "{{CANARY}}",
+  "synthetic_value_fragments": {
+    "{{JWT}}": [
+      "eyJhbGciOiJIUzI1NiJ9.",
+      "eyJzdWIiOiJmaXh0dXJlIn0.",
+      "c2lnbmF0dXJl"
+    ],
+    "{{PRIVATE_KEY}}": [
+      "BEGIN PRIVATE",
+      " KEY {{CANARY}} END PRIVATE",
+      " KEY"
+    ]
+  },
+  "cases": [
+    {
+      "name": "credential schemes and assignments",
+      "input": "Bearer {{CANARY}} token={{CANARY}} api_key: {{CANARY}}",
+      "expected": "Bearer [REDACTED] token=[REDACTED] api_key: [REDACTED]"
+    },
+    {
+      "name": "url userinfo and signed query",
+      "input": "request https://user:{{CANARY}}@provider.invalid/v1/jobs?operation=status&signature={{CANARY}}&x-amz-security-token={{CANARY}}#trace",
+      "expected": "request https://%5BREDACTED%5D@provider.invalid/v1/jobs?operation=status&signature=[REDACTED]&x-amz-security-token=[REDACTED]#trace"
+    },
+    {
+      "name": "nested sensitive fields and headers",
+      "input": {
+        "message": "provider rejected token={{CANARY}}",
+        "api_key": "{{CANARY}}",
+        "key": "{{CANARY}}",
+        "X-Api-Key": "{{CANARY}}",
+        "headers": {
+          "Authorization": "Bearer {{CANARY}}",
+          "Content-Type": "application/json",
+          "X-Request-Id": "req-fixture-001",
+          "X-Provider-Debug": "token={{CANARY}}"
+        },
+        "items": [
+          { "password": "{{CANARY}}", "attempt": 2 },
+          "Basic {{CANARY}}"
+        ]
+      },
+      "expected": {
+        "message": "provider rejected token=[REDACTED]",
+        "api_key": "[REDACTED]",
+        "key": "[REDACTED]",
+        "X-Api-Key": "[REDACTED]",
+        "headers": {
+          "Content-Type": "application/json",
+          "X-Request-Id": "req-fixture-001"
+        },
+        "items": [
+          { "password": "[REDACTED]", "attempt": 2 },
+          "Basic [REDACTED]"
+        ]
+      }
+    },
+    {
+      "name": "json jwt and private key text",
+      "input": "{\"access_token\":\"{{CANARY}}\"} jwt={{JWT}} {{PRIVATE_KEY}}",
+      "expected": "{\"access_token\":\"[REDACTED]\"} jwt=[REDACTED] [REDACTED]"
+    }
+  ]
+}

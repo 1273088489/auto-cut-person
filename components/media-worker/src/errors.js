@@ -1,7 +1,7 @@
+import { redactString, sanitize, sanitizeErrorContract } from "../../contracts/security/v1/sanitizer.mjs";
+
 const STATUS_CODE_MAP = new Map([
   [400, ["INVALID_REQUEST", false]],
-  [401, ["AUTHENTICATION_FAILED", false]],
-  [403, ["PERMISSION_DENIED", false]],
   [408, ["PROVIDER_TIMEOUT", true]],
   [409, ["PROVIDER_UNAVAILABLE", true]],
   [425, ["PROVIDER_UNAVAILABLE", true]],
@@ -10,26 +10,34 @@ const STATUS_CODE_MAP = new Map([
 
 export class WorkerError extends Error {
   constructor(code, message, { retryable = false, details = {}, cause } = {}) {
-    super(message, { cause });
+    super(redactString(typeof message === "string" ? message : "Unexpected worker failure", 500), { cause });
     this.name = "WorkerError";
     this.code = code;
     this.retryable = retryable;
-    this.details = Object.freeze({ ...details });
+    const safeDetails = sanitize(details);
+    this.details = Object.freeze(isPlainObject(safeDetails) ? safeDetails : {});
   }
 
   toContract() {
-    return {
+    return sanitizeErrorContract({
       code: this.code,
-      message: this.message.slice(0, 500),
+      message: this.message,
       retryable: this.retryable,
       ...(Object.keys(this.details).length > 0 ? { details: { ...this.details } } : {})
-    };
+    });
   }
 }
 
 export function classifyFailure(error, { stage = "provider", statusCode } = {}) {
-  if (error instanceof WorkerError) return error;
-  const effectiveStatus = statusCode ?? error?.statusCode ?? error?.status;
+  if (isWorkerError(error)) return error;
+  const effectiveStatus = statusCode ?? safeErrorField(error, "statusCode") ?? safeErrorField(error, "status");
+  if (effectiveStatus === 401 || effectiveStatus === 403) {
+    const retryable = safeErrorField(error, "retryable") === true;
+    return new WorkerError(retryable ? "PROVIDER_UNAVAILABLE" : "PROVIDER_REJECTED", "Provider request was rejected", {
+      retryable,
+      details: { stage, provider_status: effectiveStatus }
+    });
+  }
   const mapped = STATUS_CODE_MAP.get(effectiveStatus);
   if (mapped) {
     return new WorkerError(mapped[0], safeMessage(error, "Provider request failed"), {
@@ -43,7 +51,7 @@ export function classifyFailure(error, { stage = "provider", statusCode } = {}) 
       details: { stage, provider_status: effectiveStatus }
     });
   }
-  if (error?.code === "ETIMEDOUT" || error?.name === "TimeoutError") {
+  if (safeErrorField(error, "code") === "ETIMEDOUT" || safeErrorField(error, "name") === "TimeoutError") {
     return new WorkerError("PROVIDER_TIMEOUT", "Provider operation timed out", {
       retryable: true,
       details: { stage }
@@ -56,7 +64,7 @@ export function classifyFailure(error, { stage = "provider", statusCode } = {}) 
 }
 
 export function providerReportedFailure(error = {}) {
-  const retryable = error.retryable === true;
+  const retryable = safeErrorField(error, "retryable") === true;
   return new WorkerError(
     retryable ? "PROVIDER_UNAVAILABLE" : "PROVIDER_REJECTED",
     safeMessage(error, retryable ? "Provider failed temporarily" : "Provider rejected the request"),
@@ -73,6 +81,35 @@ export function downloadFailure(error) {
 }
 
 function safeMessage(error, fallback) {
-  const message = typeof error?.message === "string" ? error.message : fallback;
-  return message.replace(/https?:\/\/\S+/gi, "[redacted-url]").slice(0, 500);
+  const message = safeErrorField(error, "message");
+  return redactString(typeof message === "string" ? message : fallback, 500);
+}
+
+function safeErrorField(error, field) {
+  if (!error || typeof error !== "object") return undefined;
+  try {
+    let target = error;
+    while (target && target !== Object.prototype) {
+      const descriptor = Object.getOwnPropertyDescriptor(target, field);
+      if (descriptor) return "value" in descriptor ? descriptor.value : undefined;
+      target = Object.getPrototypeOf(target);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function isWorkerError(error) {
+  try {
+    return error instanceof WorkerError;
+  } catch {
+    return false;
+  }
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
