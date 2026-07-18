@@ -1,0 +1,17 @@
+{
+  "name": "@auto-cut/renderer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Deterministic FFmpeg renderer for versioned local manifests",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-isolation=none",
+    "fixtures:generate": "node scripts/generate-fixtures.js",
+    "toolchain:install": "node scripts/install-toolchain.js",
+    "verify:toolchain": "node scripts/verify-toolchain.js",
+    "verify:fixtures": "node scripts/verify-fixtures.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
