@@ -1,0 +1,7 @@
+{
+  "video_id": "video-fixture-001",
+  "status": "completed",
+  "result_url": "https://provider.invalid/fixtures/video-001.mp4",
+  "mime_type": "video/mp4",
+  "metadata": { "width": 1080, "height": 1920, "duration_seconds": 5 }
+}
