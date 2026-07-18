@@ -161,3 +161,25 @@
 - `next_owner`:
   - 用户审阅并将本修复合并到 `main` 后，`backend-architect` 重新执行 NXT-003 Gate，按 role/hidden/error/idempotency 合同实现 HTTP runtime 和 API 回归。
   - `application-security-engineer` 在 NXT-003 复核 token verifier、immutable principal、跨 workspace 等形 404 和 public error sanitizer 的运行时证据。
+
+### 2026-07-18 Control Plane 验证响应合同 follow-up
+
+- 工作树：`/tmp/auto-cut2.0-control-validation-contract-fix`
+- 分支：`fix/control-plane-validation-responses`
+- 任务状态：additive 合同修复与本地验证完成，等待用户审阅；未提交、未同步、未合并。
+- 安全约束：仅使用本地合同和合成测试数据；未调用真实 API，未使用或读取真实密钥、真实 Provider 响应或真实用户数据。
+- `agent_invocations`：`api-platform-engineer` 作为唯一合同 owner，复核 NXT-003 HTTP runtime 可产生的验证错误与已发布 operation responses，确认 10 个 operation 缺少 `400 INVALID_REQUEST` 声明。
+- `scope_completed`：为 `health`、`readiness`、`getPrincipal`、`listProjects`、`listRevisions`、`listTasks`、`cancelTask`、`recordApproval`、`createExport`、`getExportDownload` additive 补齐 reusable `BadRequest`；现有 5 个已声明 400 的写操作保持不变。
+- `files_changed`：`components/contracts/openapi/v1/control-plane.openapi.yaml`、`components/contracts/README.md`、`components/e2e/test/contracts.test.js`、本任务文件。
+- `contracts_changed`：Control Plane v1 的每个 operation 现在都显式声明 `400 INVALID_REQUEST`。Bearer operation 仍先认证，缺失或无效凭证保持 401；只有认证后的非法 path/header/query/body 输入返回 400。
+- `verification`：`components/e2e npm ci --offline --ignore-scripts` 使用 lockfile 和本地缓存恢复 10 个依赖，0 vulnerabilities；`npm run test:contracts` 6/6 通过；`node --check test/contracts.test.js` 通过；`git diff --check` 通过。
+- `known_risks`：本 follow-up 仅发布 additive error response，不修改请求/响应 Schema、错误注册表、sanitizer、角色矩阵或运行时实现；NXT-003 仍需用 API tests 证明各 operation 的实际 400 与 401 precedence。
+- `next_owner`：用户审阅并将本 follow-up 合并至 `main` 后，`backend-architect` 将 NXT-003 快进到最新 main，重跑全部 Control Plane HTTP 与合同回归。
+
+#### InternalError additive extension
+
+- `scope_completed`：新增 reusable `InternalError` response，并为全部 Control Plane operation additive 声明 `500 INTERNAL_ERROR`，覆盖运行时未知异常的统一脱敏回退。
+- `files_changed`：继续仅修改本 follow-up 的 `components/contracts/openapi/v1/control-plane.openapi.yaml`、`components/contracts/README.md`、`components/e2e/test/contracts.test.js` 和本任务文件。
+- `contracts_changed`：所有 operation 的 500 response 统一引用 `InternalError`；错误 body 继续使用既有 `ErrorResponse`，未新增或修改 error code。
+- `verification`：`components/e2e npm run test:contracts` 6/6 通过；`node --check test/contracts.test.js` 通过；OpenAPI 静态计数确认 15 个 operation 均声明 500；`git diff --check` 通过。
+- `known_risks`：本扩展只发布 additive 500 response，不改变正常成功、400/401/403/404/409/503、角色或敏感数据语义。
