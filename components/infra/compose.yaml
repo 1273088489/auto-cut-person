@@ -1,0 +1,222 @@
+name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging: *default-logging
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  postgres:
+    <<: *service-defaults
+    image: ${POSTGRES_IMAGE:-postgres:16.4-alpine3.20}
+    environment:
+      POSTGRES_DB: ${AUTOCUT_DB_NAME:-autocut}
+      POSTGRES_USER: ${AUTOCUT_DB_USER:-autocut}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    <<: *service-defaults
+    image: ${REDIS_IMAGE:-redis:7.4.0-alpine3.20}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        {
+          printf 'bind 0.0.0.0\nprotected-mode yes\nappendonly yes\nrequirepass '
+          cat /run/secrets/redis_password
+          printf '\n'
+        } > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf
+    secrets:
+      - redis_password
+    tmpfs:
+      - /tmp:size=1m,mode=0700
+    volumes:
+      - redis-data:/data
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_password) redis-cli ping | grep -q '^PONG$$'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  minio:
+    <<: *service-defaults
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2024-08-29T01-40-52Z}
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+    secrets:
+      - minio_root_user
+      - minio_root_password
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    networks:
+      - app-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  minio-init:
+    image: ${MINIO_MC_IMAGE:-minio/mc:RELEASE.2024-08-26T10-49-58Z}
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      MC_CONFIG_DIR: /tmp/mc
+    command:
+      - |
+        user="$$(cat /run/secrets/minio_root_user)"
+        password="$$(cat /run/secrets/minio_root_password)"
+        mc alias set local http://minio:9000 "$$user" "$$password" >/dev/null
+        mc mb --ignore-existing local/${OBJECT_BUCKET:-autocut} >/dev/null
+        mc anonymous set none local/${OBJECT_BUCKET:-autocut} >/dev/null
+    secrets:
+      - minio_root_user
+      - minio_root_password
+    tmpfs:
+      - /tmp:size=1m,mode=0700
+    networks:
+      - app-internal
+    restart: "no"
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  new-api-postgres:
+    <<: *service-defaults
+    profiles: ["gateway"]
+    image: ${POSTGRES_IMAGE:-postgres:16.4-alpine3.20}
+    environment:
+      POSTGRES_DB: ${NEW_API_DB_NAME:-newapi}
+      POSTGRES_USER: ${NEW_API_DB_USER:-newapi}
+      POSTGRES_PASSWORD_FILE: /run/secrets/new_api_db_password
+    secrets:
+      - new_api_db_password
+    volumes:
+      - new-api-postgres-data:/var/lib/postgresql/data
+    networks:
+      - gateway-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  new-api:
+    <<: *service-defaults
+    profiles: ["gateway"]
+    image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4}
+    depends_on:
+      new-api-postgres:
+        condition: service_healthy
+    environment:
+      SQL_DSN: postgres://${NEW_API_DB_USER:-newapi}:${NEW_API_DB_PASSWORD:?run scripts/bootstrap.sh first}@new-api-postgres:5432/${NEW_API_DB_NAME:-newapi}
+      SESSION_SECRET: ${NEW_API_SESSION_SECRET:?run scripts/bootstrap.sh first}
+      AGNES_API_BASE_URL: ${AGNES_API_BASE_URL:?run scripts/bootstrap.sh first}
+      AGNES_API_KEY: ${AGNES_API_KEY:?run scripts/bootstrap.sh first}
+    ports:
+      - "127.0.0.1:${NEW_API_PORT:-3000}:3000"
+    networks:
+      - gateway-internal
+      - gateway-access
+    cap_drop:
+      - ALL
+
+  control-plane:
+    <<: *service-defaults
+    profiles: ["application"]
+    image: ${CONTROL_PLANE_IMAGE:-auto-cut/control-plane:local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - app-internal
+    cap_drop:
+      - ALL
+
+  media-worker:
+    <<: *service-defaults
+    profiles: ["application"]
+    image: ${MEDIA_WORKER_IMAGE:-auto-cut/media-worker:local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - app-internal
+      - gateway-access
+    cap_drop:
+      - ALL
+
+networks:
+  app-internal:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-app-internal
+    internal: true
+  gateway-internal:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-internal
+    internal: true
+  gateway-access:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-access
+    internal: true
+
+volumes:
+  postgres-data:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-postgres-data
+  redis-data:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-redis-data
+  minio-data:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-minio-data
+  new-api-postgres-data:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-new-api-postgres-data
+
+secrets:
+  postgres_password:
+    file: ${SECRETS_DIR:-.runtime/secrets}/postgres_password
+  redis_password:
+    file: ${SECRETS_DIR:-.runtime/secrets}/redis_password
+  minio_root_user:
+    file: ${SECRETS_DIR:-.runtime/secrets}/minio_root_user
+  minio_root_password:
+    file: ${SECRETS_DIR:-.runtime/secrets}/minio_root_password
+  new_api_db_password:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_db_password
