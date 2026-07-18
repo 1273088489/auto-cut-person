@@ -26,6 +26,8 @@ paths:
       security: []
       responses:
         '200': { description: Process is alive, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Health' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /readyz:
     get:
       operationId: readiness
@@ -33,6 +35,8 @@ paths:
       security: []
       responses:
         '200': { description: Dependencies are ready, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Readiness' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '500': { $ref: '#/components/responses/InternalError' }
         '503': { description: A dependency is not ready, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Readiness' } } } }
   /v1/principal:
     get:
@@ -42,7 +46,9 @@ paths:
       x-authorized-subject-types: [user, service]
       responses:
         '200': { description: Authenticated subject and workspace roles, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Principal' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces:
     post:
       operationId: createWorkspace
@@ -57,6 +63,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/projects:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
     get:
@@ -66,9 +73,11 @@ paths:
       x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Projects, content: { application/json: { schema: { allOf: [{ $ref: '../../schemas/v1/control-plane.schema.json#/$defs/List' }, { type: object, properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Project' } } } }] } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       operationId: createProject
       tags: [project]
@@ -83,6 +92,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/projects/{projectId}/revisions:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }]
     get:
@@ -92,9 +102,11 @@ paths:
       x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Revisions, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Revision' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       operationId: createRevision
       tags: [project]
@@ -109,6 +121,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/RevisionConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/assets:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
     post:
@@ -125,6 +138,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/tasks:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
     get:
@@ -134,9 +148,11 @@ paths:
       x-authorized-roles: [owner, admin, member, viewer]
       responses:
         '200': { description: Tasks, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       operationId: createTask
       tags: [task]
@@ -151,6 +167,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/tasks/{taskId}/cancel:
     post:
       operationId: cancelTask
@@ -160,10 +177,12 @@ paths:
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/TaskId' }]
       responses:
         '202': { description: Cancellation accepted, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/TaskNotCancellable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/approvals:
     post:
       operationId: recordApproval
@@ -174,10 +193,12 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id], properties: { revision_id: { type: string }, render_task_id: { type: string } } } } } }
       responses:
         '201': { description: Approval recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Approval' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/ApprovalConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/exports:
     post:
       operationId: createExport
@@ -188,10 +209,12 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id, approval_id], properties: { revision_id: { type: string }, render_task_id: { type: string }, approval_id: { type: string }, profile: { type: string } } } } } }
       responses:
         '202': { description: Export queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/ExportConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/exports/{exportId}/download:
     get:
       operationId: getExportDownload
@@ -201,9 +224,11 @@ paths:
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ExportId' }]
       responses:
         '200': { description: Export metadata and short-lived private URL, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/DependencyUnavailable' }
 components:
   parameters:
@@ -224,6 +249,7 @@ components:
     ExportConflict: { description: Idempotency key fingerprint conflict or missing exact revision/render approval, x-error-codes: [IDEMPOTENCY_CONFLICT, APPROVAL_REQUIRED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     TaskNotCancellable: { description: Task is terminal, x-error-codes: [TASK_NOT_CANCELLABLE], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     DependencyUnavailable: { description: Required dependency is unavailable, x-error-codes: [DEPENDENCY_UNAVAILABLE], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    InternalError: { description: Unexpected component failure, x-error-codes: [INTERNAL_ERROR], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: opaque }
 x-contract-rules:
