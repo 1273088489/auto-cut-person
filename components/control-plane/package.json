@@ -6,8 +6,12 @@
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test --test-isolation=none",
-    "check": "node --check src/contracts.js && node --check src/index.js && node --check src/http.js && node --check src/server.js && node --check test/control-plane.test.js && node --check test/http.test.js"
+    "test": "node --test --test-isolation=none test/control-plane.test.js test/http.test.js",
+    "test:integration": "node --test --test-isolation=none test/postgres.integration.test.js",
+    "check": "node --check src/contracts.js && node --check src/index.js && node --check src/http.js && node --check src/migrations.js && node --check src/postgres.js && node --check src/server.js && node --check test/control-plane.test.js && node --check test/http.test.js && node --check test/postgres.integration.test.js"
+  },
+  "dependencies": {
+    "pg": "8.16.3"
   },
   "engines": {
     "node": ">=20"

@@ -1,0 +1,381 @@
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import pg from "pg";
+import { createHttpService } from "../src/http.js";
+import { IdempotencyConflictError, ResourceNotFoundError, UnauthorizedError } from "../src/index.js";
+import { PostgresControlPlane } from "../src/postgres.js";
+
+const { Pool } = pg;
+const databaseUrl = process.env.TEST_DATABASE_URL;
+if (!databaseUrl) throw new Error("TEST_DATABASE_URL is required for PostgreSQL integration tests");
+
+const migrationsPath = resolve(dirname(fileURLToPath(import.meta.url)), "../migrations");
+const owner = { userId: "owner" };
+
+test("migrations serialize startup and upgrade legacy task state", async () => {
+  await withDatabase(async (url) => {
+    const seed = new Pool({ connectionString: url });
+    const migration001 = await readFile(resolve(migrationsPath, "001_control_plane.sql"), "utf8");
+    await seed.query(migration001);
+    await seed.query("INSERT INTO workspaces(id, name) VALUES ($1, $2)", ["legacy-ws", "Legacy"]);
+    await seed.query("INSERT INTO projects(id, workspace_id, name) VALUES ($1, $2, $3)", ["legacy-project", "legacy-ws", "Legacy"]);
+    await seed.query(`
+      INSERT INTO tasks(
+        id, workspace_id, project_id, type, idempotency_key, timeout_seconds,
+        status, status_reference
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'running', $7::jsonb)
+    `, ["legacy-task", "legacy-ws", "legacy-project", "render", "legacy-key", 900, JSON.stringify({ state: "running" })]);
+    await seed.end();
+
+    const left = new PostgresControlPlane({ connection: url });
+    const right = new PostgresControlPlane({ connection: url });
+    await Promise.all([left.start(), right.start()]);
+    const status = await left.pool.query("SELECT status, status_reference FROM tasks WHERE id = $1", ["legacy-task"]);
+    assert.equal(status.rows[0].status, "in_progress");
+    assert.equal(status.rows[0].status_reference.state, "in_progress");
+    const recovered = await left.claimTask({ workerId: "legacy-worker", leaseSeconds: 60 });
+    assert.equal(recovered.id, "legacy-task");
+    assert.equal(recovered.leaseToken, "1");
+    const ledger = await left.pool.query("SELECT name FROM control_plane_schema_migrations ORDER BY name");
+    assert.deepEqual(ledger.rows.map((row) => row.name), [
+      "001_control_plane.sql",
+      "002_contract_reconciliation.sql",
+      "003_control_persistence.sql"
+    ]);
+    await Promise.all([left.close(), right.close()]);
+
+    const tamper = new Pool({ connectionString: url });
+    await tamper.query(`
+      INSERT INTO control_plane_schema_migrations(name, checksum)
+      VALUES ('999_missing.sql', $1)
+    `, ["f".repeat(64)]);
+    const missingFile = new PostgresControlPlane({ connection: url });
+    await assert.rejects(() => missingFile.start(), /Applied migration file is missing/);
+    await missingFile.close();
+    await tamper.query("DELETE FROM control_plane_schema_migrations WHERE name = '999_missing.sql'");
+    await tamper.query(`
+      UPDATE control_plane_schema_migrations SET checksum = $1
+      WHERE name = '003_control_persistence.sql'
+    `, ["0".repeat(64)]);
+    const checksumMismatch = new PostgresControlPlane({ connection: url });
+    await assert.rejects(() => checksumMismatch.start(), /checksum mismatch/);
+    await checksumMismatch.close();
+    await tamper.end();
+  });
+});
+
+test("empty migration rollback scripts execute conditionally", async () => {
+  await withDatabase(async (url) => {
+    const adapter = new PostgresControlPlane({ connection: url });
+    await adapter.start();
+    const down003 = await readFile(resolve(migrationsPath, "003_control_persistence.down.sql"), "utf8");
+    const down002 = await readFile(resolve(migrationsPath, "002_contract_reconciliation.down.sql"), "utf8");
+    const rollbackClient = await adapter.pool.connect();
+    try {
+      await rollbackClient.query(down003);
+    } finally {
+      rollbackClient.release();
+    }
+    const downgraded = await adapter.pool.query(`
+      SELECT to_regclass('public.revisions') AS revisions,
+             EXISTS (
+               SELECT 1 FROM control_plane_schema_migrations
+               WHERE name = '003_control_persistence.sql'
+             ) AS ledger_entry
+    `);
+    assert.equal(downgraded.rows[0].revisions, null);
+    assert.equal(downgraded.rows[0].ledger_entry, false);
+    await adapter.close();
+
+    const restarted = new PostgresControlPlane({ connection: url });
+    await restarted.start();
+    const reapplied = await restarted.pool.query(`
+      SELECT to_regclass('public.revisions') AS revisions,
+             EXISTS (
+               SELECT 1 FROM control_plane_schema_migrations
+               WHERE name = '003_control_persistence.sql'
+             ) AS ledger_entry
+    `);
+    assert.equal(reapplied.rows[0].revisions, "revisions");
+    assert.equal(reapplied.rows[0].ledger_entry, true);
+
+    const client = await restarted.pool.connect();
+    try {
+      await client.query(down003);
+      await client.query(down002);
+    } finally {
+      client.release();
+      await restarted.close();
+    }
+  });
+});
+
+test("durable workflow survives restart and enforces idempotency, fencing, deadlines, audit, and pagination", async () => {
+  await withDatabase(async (url) => {
+    const first = new PostgresControlPlane({ connection: url });
+    await first.start();
+
+    const [workspace, duplicateWorkspace] = await Promise.all([
+      first.createWorkspace(owner, { name: "Primary", idempotencyKey: "workspace-key-0001" }),
+      first.createWorkspace(owner, { name: "Primary", idempotencyKey: "workspace-key-0001" })
+    ]);
+    assert.equal(duplicateWorkspace.id, workspace.id);
+    const secondary = await first.createWorkspace(owner, { name: "Secondary", idempotencyKey: "workspace-key-0002" });
+
+    const hostileName = "project ' ; SELECT pg_sleep(10); --";
+    const primaryProject = await first.createProject(owner, {
+      workspaceId: workspace.id, name: hostileName, idempotencyKey: "same-project-key"
+    });
+    const secondaryProject = await first.createProject(owner, {
+      workspaceId: secondary.id, name: "Secondary project", idempotencyKey: "same-project-key"
+    });
+    assert.notEqual(primaryProject.id, secondaryProject.id);
+    assert.equal((await first.getProject(owner, primaryProject.id)).name, hostileName);
+    await assert.rejects(() => first.getWorkspace({ userId: "outsider" }, workspace.id), UnauthorizedError);
+    await assert.rejects(() => first.createAsset(owner, {
+      workspaceId: workspace.id,
+      projectId: secondaryProject.id,
+      kind: "image",
+      idempotencyKey: "cross-workspace-asset-key"
+    }), ResourceNotFoundError);
+    await assert.rejects(() => first.createProject(owner, {
+      workspaceId: workspace.id, name: "Different", idempotencyKey: "same-project-key"
+    }), IdempotencyConflictError);
+
+    const canary = "SYNTHETIC_CANARY_NXT004";
+    const revision = await first.createRevision(owner, {
+      workspaceId: workspace.id,
+      projectId: primaryProject.id,
+      expectedVersion: 1,
+      idempotencyKey: "revision-key-0001",
+      manifest: {
+        title: "Synthetic",
+        raw_provider_response: { value: canary },
+        signed_provider_url: `https://provider.invalid/${canary}`
+      }
+    });
+    const render = await first.createTask(owner, {
+      workspaceId: workspace.id,
+      projectId: primaryProject.id,
+      revisionId: revision.id,
+      type: "render",
+      idempotencyKey: "render-key-0001"
+    });
+    const lease1 = await first.claimTask({ workspaceId: workspace.id, workerId: "worker-a", leaseSeconds: 60 });
+    assert.equal(lease1.id, render.id);
+    await first.pool.query("UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1", [render.id]);
+    const lease2 = await first.claimTask({ workspaceId: workspace.id, workerId: "worker-b", leaseSeconds: 60 });
+    assert.equal(BigInt(lease2.leaseToken) > BigInt(lease1.leaseToken), true);
+    await assert.rejects(() => first.completeTaskLease({
+      workspaceId: workspace.id, taskId: render.id, workerId: "worker-a",
+      leaseToken: lease1.leaseToken, state: "succeeded"
+    }));
+    const terminalAttempts = await Promise.allSettled([
+      first.completeTaskLease({
+        workspaceId: workspace.id, taskId: render.id, workerId: "worker-b",
+        leaseToken: lease2.leaseToken, state: "succeeded",
+        result: {
+          normalized: { asset_id: "asset-synthetic" },
+          raw_provider_response: { value: canary },
+          signed_provider_url: `https://provider.invalid/${canary}`
+        }
+      }),
+      first.completeTaskLease({
+        workspaceId: workspace.id, taskId: render.id, workerId: "worker-b",
+        leaseToken: lease2.leaseToken, state: "succeeded"
+      })
+    ]);
+    assert.equal(terminalAttempts.filter((entry) => entry.status === "fulfilled").length, 1);
+    assert.equal((await first.getTask(owner, render.id)).status, "succeeded");
+
+    const deadlineTask = await first.createTask(owner, {
+      workspaceId: workspace.id,
+      revisionId: revision.id,
+      type: "generation",
+      timeoutSeconds: 60,
+      idempotencyKey: "deadline-key-0001"
+    });
+    const deadlineLease = await first.claimTask({ workspaceId: workspace.id, workerId: "worker-c", leaseSeconds: 60 });
+    assert.equal(deadlineLease.id, deadlineTask.id);
+    await first.pool.query("UPDATE tasks SET deadline_at = now() - interval '1 second' WHERE id = $1", [deadlineTask.id]);
+    await assert.rejects(() => first.completeTaskLease({
+      workspaceId: workspace.id, taskId: deadlineTask.id, workerId: "worker-c",
+      leaseToken: deadlineLease.leaseToken, state: "succeeded"
+    }));
+    assert.equal((await first.getTask(owner, deadlineTask.id)).status, "expired");
+
+    const approval = await first.recordApproval(owner, {
+      workspaceId: workspace.id,
+      revisionId: revision.id,
+      renderTaskId: render.id,
+      idempotencyKey: "approval-key-0001"
+    });
+    const exported = await first.createExport(owner, {
+      workspaceId: workspace.id,
+      revisionId: revision.id,
+      renderTaskId: render.id,
+      approvalId: approval.id,
+      idempotencyKey: "export-key-0001"
+    });
+    await first.setExportDownload(owner, exported.id, {
+      downloadUrl: "https://objects.invalid/synthetic-export",
+      expiresAt: "2030-01-01T00:00:00.000Z"
+    });
+
+    for (let index = 0; index < 4; index += 1) {
+      await first.createProject(owner, {
+        workspaceId: workspace.id,
+        name: `Page ${index}`,
+        idempotencyKey: `page-project-key-${index}`
+      });
+    }
+    const page1 = await first.listProjectsPage(owner, workspace.id, { limit: 2 });
+    assert.equal(page1.items.length, 2);
+    assert.ok(page1.nextCursor);
+    const insertedAfterCursor = await first.createProject(owner, {
+      workspaceId: workspace.id, name: "Inserted later", idempotencyKey: "page-project-key-later"
+    });
+    const page2 = await first.listProjectsPage(owner, workspace.id, { limit: 10, cursor: page1.nextCursor });
+    assert.equal(page2.items.some((item) => page1.items.some((firstItem) => firstItem.id === item.id)), false);
+    assert.equal(page2.items.some((item) => item.id === insertedAfterCursor.id), false);
+
+    await first.pool.query(`
+      INSERT INTO projects(id, workspace_id, name, description)
+      SELECT 'plan-project-' || value, $1, 'Plan probe ' || value, ''
+      FROM generate_series(1, 2000) AS value
+    `, [workspace.id]);
+    await first.pool.query("ANALYZE projects");
+    await first.pool.query("ANALYZE tasks");
+    const planner = await first.pool.connect();
+    try {
+      await planner.query("BEGIN");
+      await planner.query("SET LOCAL enable_seqscan = off");
+      const projectPlan = await planner.query(`
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+        SELECT * FROM projects
+        WHERE workspace_id = $1
+          AND (created_at, id) < ($2::timestamptz, $3)
+        ORDER BY created_at DESC, id DESC
+        LIMIT 25
+      `, [workspace.id, "2100-01-01T00:00:00.000Z", "zzzz"]);
+      assert.match(JSON.stringify(projectPlan.rows[0]["QUERY PLAN"]), /projects_workspace_page_idx/);
+      const deadlinePlan = await planner.query(`
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+        SELECT id FROM tasks
+        WHERE status IN ('queued', 'in_progress') AND deadline_at <= now()
+        ORDER BY deadline_at, id
+        LIMIT 100
+      `);
+      assert.match(JSON.stringify(deadlinePlan.rows[0]["QUERY PLAN"]), /tasks_deadline_idx/);
+      await planner.query("ROLLBACK");
+    } finally {
+      await planner.query("ROLLBACK").catch(() => {});
+      planner.release();
+    }
+
+    const persistedJson = await first.pool.query("SELECT manifest FROM revisions WHERE id = $1", [revision.id]);
+    assert.doesNotMatch(JSON.stringify(persistedJson.rows[0].manifest), new RegExp(canary));
+    assert.equal(Object.hasOwn(persistedJson.rows[0].manifest, "raw_provider_response"), false);
+    assert.equal(Object.hasOwn(persistedJson.rows[0].manifest, "signed_provider_url"), false);
+    const taskResult = await first.pool.query("SELECT result FROM tasks WHERE id = $1", [render.id]);
+    assert.doesNotMatch(JSON.stringify(taskResult.rows[0].result), new RegExp(canary));
+    assert.equal(Object.hasOwn(taskResult.rows[0].result ?? {}, "raw_provider_response"), false);
+    assert.equal(Object.hasOwn(taskResult.rows[0].result ?? {}, "signed_provider_url"), false);
+
+    const terminalAudit = await first.pool.query(`
+      SELECT count(*)::integer AS count FROM audit_records
+      WHERE workspace_id = $1 AND entity_id = $2 AND action = 'task.succeeded'
+    `, [workspace.id, render.id]);
+    assert.equal(terminalAudit.rows[0].count, 1);
+    await assert.rejects(
+      () => first.pool.query("UPDATE audit_records SET action = $1 WHERE workspace_id = $2", ["tampered", workspace.id]),
+      (error) => error.code === "55000"
+    );
+    await assert.rejects(
+      () => first.pool.query("DELETE FROM audit_records WHERE workspace_id = $1", [workspace.id]),
+      (error) => error.code === "55000"
+    );
+    await assert.rejects(
+      () => first.pool.query("TRUNCATE audit_records"),
+      (error) => error.code === "55000"
+    );
+
+    await first.close();
+    await first.close();
+    await assert.rejects(() => first.pool.query("SELECT 1"));
+
+    const second = new PostgresControlPlane({ connection: url });
+    const service = createHttpService({
+      controlPlane: second,
+      port: 0,
+      verifyBearer: async () => ({
+        subject_id: "owner",
+        subject_type: "user",
+        memberships: [{ workspace_id: workspace.id, role: "owner" }]
+      })
+    });
+    await service.start();
+    const address = service.address();
+    const durableFacts = await second.pool.query(`
+      SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1) AS project,
+             EXISTS (SELECT 1 FROM revisions WHERE id = $2) AS revision,
+             EXISTS (SELECT 1 FROM tasks WHERE id = $3) AS task,
+             EXISTS (SELECT 1 FROM approvals WHERE id = $4) AS approval,
+             EXISTS (SELECT 1 FROM exports WHERE id = $5) AS export
+    `, [primaryProject.id, revision.id, render.id, approval.id, exported.id]);
+    assert.deepEqual(durableFacts.rows[0], {
+      project: true,
+      revision: true,
+      task: true,
+      approval: true,
+      export: true
+    });
+    const ready = await fetch(`http://127.0.0.1:${address.port}/readyz`);
+    assert.equal(ready.status, 200);
+    assert.equal((await ready.json()).dependencies.postgresql_repository, "ready");
+    const tasks = await fetch(`http://127.0.0.1:${address.port}/v1/workspaces/${workspace.id}/tasks`, {
+      headers: { Authorization: "Bearer synthetic" }
+    });
+    assert.equal(tasks.status, 200);
+    assert.equal((await tasks.json()).items.some((item) => item.id === render.id), true);
+    const download = await second.getExportDownload(owner, workspace.id, exported.id);
+    assert.equal(download.downloadUrl, "https://objects.invalid/synthetic-export");
+    assert.equal((await second.listAuditRecords(owner, workspace.id)).length > 0, true);
+    assert.equal((await second.createProject(owner, {
+      workspaceId: workspace.id, name: hostileName, idempotencyKey: "same-project-key"
+    })).id, primaryProject.id);
+    await service.stop();
+    await service.stop();
+    assert.equal(second.isReady(), false);
+  });
+});
+
+async function withDatabase(callback) {
+  const adminUrl = new URL(databaseUrl);
+  adminUrl.pathname = "/postgres";
+  const admin = new Pool({ connectionString: adminUrl.toString() });
+  const name = `nxt004_${randomBytes(8).toString("hex")}`;
+  const identifier = quoteIdentifier(name);
+  await admin.query(`CREATE DATABASE ${identifier}`);
+  const targetUrl = new URL(databaseUrl);
+  targetUrl.pathname = `/${name}`;
+  let callbackError = null;
+  try {
+    await callback(targetUrl.toString());
+  } catch (error) {
+    callbackError = error;
+  } finally {
+    await admin.query(`DROP DATABASE ${identifier} WITH (FORCE)`);
+    await admin.end();
+  }
+  if (callbackError) throw callbackError;
+}
+
+function quoteIdentifier(value) {
+  if (!/^nxt004_[0-9a-f]{16}$/.test(value)) throw new Error("unsafe database identifier");
+  return `"${value}"`;
+}

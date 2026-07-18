@@ -6,8 +6,10 @@ ENV NODE_ENV=production \
 
 WORKDIR /app/components/control-plane
 
-COPY --chown=node:node components/control-plane/package.json ./package.json
+COPY --chown=node:node components/control-plane/package.json components/control-plane/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --chown=node:node components/control-plane/src ./src
+COPY --chown=node:node components/control-plane/migrations ./migrations
 COPY --chown=node:node components/contracts/security/v1/sanitizer.mjs /app/components/contracts/security/v1/sanitizer.mjs
 COPY --chown=node:node components/contracts/security/v1/sanitizer-policy.json /app/components/contracts/security/v1/sanitizer-policy.json
 

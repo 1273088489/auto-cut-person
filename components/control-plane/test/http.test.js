@@ -607,7 +607,13 @@ test("HTTP parsing limits and unexpected failures stay bounded and sanitized", a
 
 test("standalone runtime handles repeated SIGTERM and exits cleanly", async () => {
   const child = fork(new URL("../src/server.js", import.meta.url), [], {
-    env: { ...process.env, HOST: "127.0.0.1", PORT: "0", SHUTDOWN_TIMEOUT_MS: "500" },
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: "0",
+      SHUTDOWN_TIMEOUT_MS: "500",
+      CONTROL_PLANE_REPOSITORY: "memory"
+    },
     stdio: ["ignore", "ignore", "ignore", "ipc"]
   });
   try {
