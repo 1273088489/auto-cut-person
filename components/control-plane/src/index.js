@@ -264,10 +264,6 @@ export class ControlPlane {
     if (task.status !== nextState && !TASK_STATE_TRANSITIONS[task.status].has(nextState)) {
       throw new ConflictError(`invalid task transition: ${task.status} -> ${nextState}`);
     }
-    if (nextState === "queued" && task.status === "failed") {
-      if (task.retryCount >= task.maxRetries) throw new ConflictError("retry limit exceeded");
-      task.retryCount += 1;
-    }
     task.status = nextState;
     task.statusReference = { state: nextState, source: required(source, "source"), detail, updatedAt: this.clock() };
     task.updatedAt = this.clock();

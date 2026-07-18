@@ -126,7 +126,7 @@ export class MediaWorker {
       if (status.state === "failed") return this.#fail(jobId, providerReportedFailure(status.error));
       if (status.state === "cancelled") return this.#transition(jobId, "cancelled", { completed_at: this.#nowIso() });
       if (status.state === "expired") return this.#expire(jobId);
-      if (status.state === "succeeded") {
+      if (status.state === "completed" || status.state === "succeeded") {
         try {
           return await this.#persistResult(jobId, job.providerReference, deadline);
         } catch (error) {
@@ -207,7 +207,7 @@ export class MediaWorker {
         this.#fail(job.job_id, providerReportedFailure(event.error));
       } else if (event.state === "cancelled") {
         this.#transition(job.job_id, "cancelled", { completed_at: this.#nowIso() });
-      } else if (event.state === "succeeded") {
+      } else if (event.state === "completed" || event.state === "succeeded") {
         await this.#persistResult(
           job.job_id,
           { ...job.providerReference, videoId: event.videoId },
