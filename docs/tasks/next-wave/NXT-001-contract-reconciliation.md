@@ -175,3 +175,11 @@
 - `verification`：`components/e2e npm ci --offline --ignore-scripts` 使用 lockfile 和本地缓存恢复 10 个依赖，0 vulnerabilities；`npm run test:contracts` 6/6 通过；`node --check test/contracts.test.js` 通过；`git diff --check` 通过。
 - `known_risks`：本 follow-up 仅发布 additive error response，不修改请求/响应 Schema、错误注册表、sanitizer、角色矩阵或运行时实现；NXT-003 仍需用 API tests 证明各 operation 的实际 400 与 401 precedence。
 - `next_owner`：用户审阅并将本 follow-up 合并至 `main` 后，`backend-architect` 将 NXT-003 快进到最新 main，重跑全部 Control Plane HTTP 与合同回归。
+
+#### InternalError additive extension
+
+- `scope_completed`：新增 reusable `InternalError` response，并为全部 Control Plane operation additive 声明 `500 INTERNAL_ERROR`，覆盖运行时未知异常的统一脱敏回退。
+- `files_changed`：继续仅修改本 follow-up 的 `components/contracts/openapi/v1/control-plane.openapi.yaml`、`components/contracts/README.md`、`components/e2e/test/contracts.test.js` 和本任务文件。
+- `contracts_changed`：所有 operation 的 500 response 统一引用 `InternalError`；错误 body 继续使用既有 `ErrorResponse`，未新增或修改 error code。
+- `verification`：`components/e2e npm run test:contracts` 6/6 通过；`node --check test/contracts.test.js` 通过；OpenAPI 静态计数确认 15 个 operation 均声明 500；`git diff --check` 通过。
+- `known_risks`：本扩展只发布 additive 500 response，不改变正常成功、400/401/403/404/409/503、角色或敏感数据语义。

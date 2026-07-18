@@ -109,6 +109,15 @@ test("Control Plane OpenAPI fixes authentication, authorization, hiding, and ide
     assert.deepEqual(resolved["x-error-codes"], ["INVALID_REQUEST"], `${operation.operationId} 400 must declare INVALID_REQUEST`);
   }
 
+  const internalError = document.components.responses.InternalError;
+  assert.deepEqual(internalError["x-error-codes"], ["INTERNAL_ERROR"]);
+  assert.equal(registry.codes.INTERNAL_ERROR.http_status, 500);
+  for (const { operation } of operations) {
+    assert.equal(operation.responses?.["500"]?.$ref, "#/components/responses/InternalError", `${operation.operationId} must declare InternalError`);
+    const resolved = resolveResponse(document, operation.responses["500"]);
+    assert.deepEqual(resolved["x-error-codes"], ["INTERNAL_ERROR"], `${operation.operationId} 500 must declare INTERNAL_ERROR`);
+  }
+
   for (const { operation } of bearerOperations) {
     assert.equal(operation.responses?.["401"]?.$ref, "#/components/responses/Unauthorized", `${operation.operationId} must declare Unauthorized`);
   }
