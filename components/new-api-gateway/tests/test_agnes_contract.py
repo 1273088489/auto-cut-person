@@ -16,6 +16,7 @@ from agnes_contract import (  # noqa: E402
     normalize_error,
     normalize_video_status,
     parse_video_submission,
+    upstream_model,
     validate_provider_url,
     video_poll_path,
 )
@@ -56,14 +57,36 @@ class AgnesContractTests(unittest.TestCase):
         self.assertNotIn("response_format", actual)
         self.assertIn("data", fixture("image.response.json"))
 
+    def test_model_aliases_have_one_reviewed_upstream_mapping(self):
+        self.assertEqual(upstream_model("agnes-2.0-flash", "llm"), "Agnes-2.0-Flash")
+        self.assertEqual(
+            upstream_model("agnes-image-2.0-flash", "image"), "Agnes-Image-2.0-Flash"
+        )
+        self.assertEqual(upstream_model("agnes-video-v2", "video"), "Agnes-Video-V2.0")
+        with self.assertRaises(ContractError):
+            upstream_model("agnes-video-v2.0", "video")
+        with self.assertRaises(ContractError):
+            upstream_model("agnes-video-v2", "image")
+
     def test_video_submission_and_polling_mapping(self):
         ids = parse_video_submission(fixture("video.submit.response.json"))
         self.assertEqual(ids, {"task_id": "task-fixture-001", "video_id": "video-fixture-001"})
         self.assertEqual(video_poll_path(ids["video_id"]), "/agnesapi?video_id=video-fixture-001")
         self.assertEqual(normalize_video_status(fixture("video.poll.queued.json"))["status"], "queued")
-        self.assertEqual(normalize_video_status(fixture("video.poll.in-progress.json"))["status"], "running")
-        completed = normalize_video_status(fixture("video.poll.completed.json"))
-        self.assertEqual(completed, {"status": "succeeded", "result_url": "https://provider.invalid/fixtures/video-001.mp4"})
+        self.assertEqual(
+            normalize_video_status(fixture("video.poll.in-progress.json"))["status"], "in_progress"
+        )
+        completed = normalize_video_status(
+            fixture("video.poll.completed.json"), expected_video_id=ids["video_id"]
+        )
+        self.assertEqual(
+            completed,
+            {
+                "video_id": "video-fixture-001",
+                "status": "completed",
+                "result_url": "https://provider.invalid/fixtures/video-001.mp4",
+            },
+        )
         failed = normalize_video_status(fixture("video.poll.failed.json"))
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["error"]["code"], "PROVIDER_TIMEOUT")
@@ -78,7 +101,7 @@ class AgnesContractTests(unittest.TestCase):
                 }
             }
         )
-        self.assertEqual(completed, {"status": "running"})
+        self.assertEqual(completed, {"video_id": "video-fixture-001", "status": "in_progress"})
         completed = normalize_video_status(
             {
                 "data": {
@@ -88,7 +111,7 @@ class AgnesContractTests(unittest.TestCase):
                 }
             }
         )
-        self.assertEqual(completed["status"], "succeeded")
+        self.assertEqual(completed["status"], "completed")
         self.assertEqual(completed["result_url"], "https://provider.invalid/fixtures/video-001.mp4")
 
     def test_video_ids_and_poll_path_are_trimmed_and_escaped(self):
@@ -178,6 +201,10 @@ class AgnesContractTests(unittest.TestCase):
             normalize_video_status({"status": "completed"})
         with self.assertRaises(ContractError):
             build_video_request(" ")
+        with self.assertRaises(ContractError):
+            normalize_video_status(
+                fixture("video.poll.queued.json"), expected_video_id="another-video"
+            )
 
     def test_hostile_mappings_and_status_conversion_hooks_fail_closed(self):
         class HostileMapping(Mapping):
@@ -222,7 +249,9 @@ class AgnesContractTests(unittest.TestCase):
         self.assertFalse(nested.called)
 
         failed_error = HostileMapping()
-        failed = normalize_video_status({"status": "failed", "error": failed_error})
+        failed = normalize_video_status(
+            {"video_id": "video-fixture-001", "status": "failed", "error": failed_error}
+        )
         self.assertEqual(failed["error"]["code"], "PROVIDER_REJECTED")
         self.assertFalse(failed_error.called)
 
