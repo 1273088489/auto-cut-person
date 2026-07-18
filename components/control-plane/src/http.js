@@ -71,13 +71,18 @@ export function createHttpService({
   let stopPromise = null;
   const drainWaiters = new Set();
 
-  const readiness = () => ({
-    status: listening && !stopping ? "ready" : "not_ready",
-    dependencies: {
-      http_listener: listening && !stopping ? "ready" : "not_ready",
-      in_memory_repository: "ready"
-    }
-  });
+  const readiness = () => {
+    const durable = typeof controlPlane.isReady === "function";
+    const repositoryReady = durable ? controlPlane.isReady() : true;
+    const ready = listening && !stopping && repositoryReady;
+    return {
+      status: ready ? "ready" : "not_ready",
+      dependencies: {
+        http_listener: listening && !stopping ? "ready" : "not_ready",
+        [durable ? "postgresql_repository" : "in_memory_repository"]: repositoryReady ? "ready" : "not_ready"
+      }
+    };
+  };
 
   const server = createNodeServer({
     maxHeaderSize: 16 * 1024,
@@ -126,28 +131,29 @@ export function createHttpService({
     stopPromise = (async () => {
       stopping = true;
       listening = false;
-      if (!server.listening) return;
-
-      let closeCompleted = false;
-      const closePromise = new Promise((resolve) => {
-        server.close(() => {
-          closeCompleted = true;
-          resolve();
+      if (server.listening) {
+        let closeCompleted = false;
+        const closePromise = new Promise((resolve) => {
+          server.close(() => {
+            closeCompleted = true;
+            resolve();
+          });
         });
-      });
-      server.closeIdleConnections?.();
-      const drainPromise = activeRequests === 0
-        ? Promise.resolve()
-        : new Promise((resolve) => drainWaiters.add(resolve));
+        server.closeIdleConnections?.();
+        const drainPromise = activeRequests === 0
+          ? Promise.resolve()
+          : new Promise((resolve) => drainWaiters.add(resolve));
 
-      const completed = await Promise.race([
-        Promise.all([closePromise, drainPromise]).then(() => true),
-        delay(timeoutMs).then(() => false)
-      ]);
-      if (!completed) {
-        server.closeAllConnections?.();
-        if (!closeCompleted) await Promise.race([closePromise, delay(100)]);
+        const completed = await Promise.race([
+          Promise.all([closePromise, drainPromise]).then(() => true),
+          delay(timeoutMs).then(() => false)
+        ]);
+        if (!completed) {
+          server.closeAllConnections?.();
+          if (!closeCompleted) await Promise.race([closePromise, delay(100)]);
+        }
       }
+      await controlPlane.close?.();
     })();
     return stopPromise;
   };
@@ -159,19 +165,25 @@ export function createHttpService({
     async start() {
       if (listening) return server.address();
       if (stopping) throw new Error("service is stopping");
-      await new Promise((resolve, reject) => {
-        const onError = (error) => {
-          server.off("listening", onListening);
-          reject(error);
-        };
-        const onListening = () => {
-          server.off("error", onError);
-          resolve();
-        };
-        server.once("error", onError);
-        server.once("listening", onListening);
-        server.listen(port, host);
-      });
+      await controlPlane.start?.();
+      try {
+        await new Promise((resolve, reject) => {
+          const onError = (error) => {
+            server.off("listening", onListening);
+            reject(error);
+          };
+          const onListening = () => {
+            server.off("error", onError);
+            resolve();
+          };
+          server.once("error", onError);
+          server.once("listening", onListening);
+          server.listen(port, host);
+        });
+      } catch (error) {
+        await controlPlane.close?.().catch(() => {});
+        throw error;
+      }
       listening = true;
       return server.address();
     },
@@ -190,6 +202,7 @@ async function dispatch(context) {
   }
   if (method === "GET" && url.pathname === "/readyz") {
     rejectRequestIdentityInputs(request, url);
+    await context.controlPlane.checkHealth?.();
     const body = readiness();
     return sendJson(response, body.status === "ready" ? 200 : 503, body);
   }
@@ -198,7 +211,7 @@ async function dispatch(context) {
   const actor = Object.freeze({ userId: principal.subject_id });
 
   if (method === "GET" && url.pathname === "/v1/principal") {
-    return sendJson(response, 200, principalDto(principal, context.controlPlane));
+    return sendJson(response, 200, await principalDto(principal, context.controlPlane));
   }
 
   if (method === "POST" && url.pathname === "/v1/workspaces") {
@@ -207,7 +220,7 @@ async function dispatch(context) {
     const body = await readJson(request, context.bodyLimitBytes);
     validateObject(body, ["name"], ["name"]);
     rejectIdentityBody(body);
-    const workspace = context.controlPlane.createWorkspace(actor, {
+    const workspace = await context.controlPlane.createWorkspace(actor, {
       name: validateString(body.name, "name", { max: 200 }),
       idempotencyKey
     });
@@ -218,16 +231,16 @@ async function dispatch(context) {
   if (projects) {
     const workspaceId = validateId(projects.workspaceId, "workspaceId");
     if (method === "GET") {
-      authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
-      return sendJson(response, 200, listDto(context.controlPlane.listProjects(actor, workspaceId).map(projectDto)));
+      await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+      return sendJson(response, 200, listDto((await context.controlPlane.listProjects(actor, workspaceId)).map(projectDto)));
     }
     if (method === "POST") {
-      authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+      await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
       const idempotencyKey = idempotencyHeader(request);
       const body = await readJson(request, context.bodyLimitBytes);
       validateObject(body, ["name", "description"], ["name"]);
       rejectIdentityBody(body);
-      const project = context.controlPlane.createProject(actor, {
+      const project = await context.controlPlane.createProject(actor, {
         workspaceId,
         name: validateString(body.name, "name", { max: 200 }),
         description: validateOptionalString(body.description, "description", { max: 2000 }) ?? "",
@@ -242,18 +255,18 @@ async function dispatch(context) {
     const workspaceId = validateId(revisions.workspaceId, "workspaceId");
     const projectId = validateId(revisions.projectId, "projectId");
     if (method === "GET") {
-      authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
-      return sendJson(response, 200, listDto(context.controlPlane.listRevisions(actor, workspaceId, projectId).map(revisionDto)));
+      await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+      return sendJson(response, 200, listDto((await context.controlPlane.listRevisions(actor, workspaceId, projectId)).map(revisionDto)));
     }
     if (method === "POST") {
-      authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+      await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
       const idempotencyKey = idempotencyHeader(request);
       const expectedVersion = ifMatchHeader(request);
       const body = await readJson(request, context.bodyLimitBytes);
       validateObject(body, ["manifest"], ["manifest"]);
       rejectIdentityBody(body);
       validatePlainObject(body.manifest, "manifest");
-      const revision = context.controlPlane.createRevision(actor, {
+      const revision = await context.controlPlane.createRevision(actor, {
         workspaceId, projectId, manifest: body.manifest, expectedVersion, idempotencyKey
       });
       return sendJson(response, 201, revisionDto(revision));
@@ -263,14 +276,14 @@ async function dispatch(context) {
   const assets = matchPath(url.pathname, "/v1/workspaces/:workspaceId/assets");
   if (assets && method === "POST") {
     const workspaceId = validateId(assets.workspaceId, "workspaceId");
-    authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
     const idempotencyKey = idempotencyHeader(request);
     const body = await readJson(request, context.bodyLimitBytes);
     validateObject(body, ["project_id", "kind", "upload_intent", "metadata"], ["project_id", "kind"]);
     rejectIdentityBody(body);
     const uploadIntent = validateUploadIntent(body.upload_intent);
     if (body.metadata !== undefined) validatePlainObject(body.metadata, "metadata");
-    const asset = context.controlPlane.createAsset(actor, {
+    const asset = await context.controlPlane.createAsset(actor, {
       workspaceId,
       projectId: validateId(body.project_id, "project_id"),
       kind: validateEnum(body.kind, "kind", ["image", "video", "audio", "document"]),
@@ -285,17 +298,17 @@ async function dispatch(context) {
   if (tasks) {
     const workspaceId = validateId(tasks.workspaceId, "workspaceId");
     if (method === "GET") {
-      authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
-      return sendJson(response, 200, listDto(context.controlPlane.listTasks(actor, workspaceId).map(taskDto)));
+      await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+      return sendJson(response, 200, listDto((await context.controlPlane.listTasks(actor, workspaceId)).map(taskDto)));
     }
     if (method === "POST") {
-      authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+      await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
       const idempotencyKey = idempotencyHeader(request);
       const body = await readJson(request, context.bodyLimitBytes);
       validateObject(body, ["type", "project_id", "revision_id", "input"], ["type", "revision_id"]);
       rejectIdentityBody(body);
       if (body.input !== undefined) validatePlainObject(body.input, "input");
-      const task = context.controlPlane.createTask(actor, {
+      const task = await context.controlPlane.createTask(actor, {
         workspaceId,
         projectId: body.project_id === undefined ? null : validateId(body.project_id, "project_id"),
         revisionId: validateId(body.revision_id, "revision_id"),
@@ -310,21 +323,21 @@ async function dispatch(context) {
   const cancellation = matchPath(url.pathname, "/v1/workspaces/:workspaceId/tasks/:taskId/cancel");
   if (cancellation && method === "POST") {
     const workspaceId = validateId(cancellation.workspaceId, "workspaceId");
-    authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
+    await authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
     await ensureEmptyBody(request);
-    const task = context.controlPlane.cancelTask(actor, workspaceId, validateId(cancellation.taskId, "taskId"));
+    const task = await context.controlPlane.cancelTask(actor, workspaceId, validateId(cancellation.taskId, "taskId"));
     return sendJson(response, 202, taskDto(task));
   }
 
   const approvals = matchPath(url.pathname, "/v1/workspaces/:workspaceId/approvals");
   if (approvals && method === "POST") {
     const workspaceId = validateId(approvals.workspaceId, "workspaceId");
-    authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
+    await authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
     const idempotencyKey = idempotencyHeader(request);
     const body = await readJson(request, context.bodyLimitBytes);
     validateObject(body, ["revision_id", "render_task_id"], ["revision_id", "render_task_id"]);
     rejectIdentityBody(body);
-    const approval = context.controlPlane.recordApproval(actor, {
+    const approval = await context.controlPlane.recordApproval(actor, {
       workspaceId,
       revisionId: validateId(body.revision_id, "revision_id"),
       renderTaskId: validateId(body.render_task_id, "render_task_id"),
@@ -336,12 +349,12 @@ async function dispatch(context) {
   const exportsPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/exports");
   if (exportsPath && method === "POST") {
     const workspaceId = validateId(exportsPath.workspaceId, "workspaceId");
-    authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
     const idempotencyKey = idempotencyHeader(request);
     const body = await readJson(request, context.bodyLimitBytes);
     validateObject(body, ["revision_id", "render_task_id", "approval_id", "profile"], ["revision_id", "render_task_id", "approval_id"]);
     rejectIdentityBody(body);
-    const exportRecord = context.controlPlane.createExport(actor, {
+    const exportRecord = await context.controlPlane.createExport(actor, {
       workspaceId,
       revisionId: validateId(body.revision_id, "revision_id"),
       renderTaskId: validateId(body.render_task_id, "render_task_id"),
@@ -355,8 +368,8 @@ async function dispatch(context) {
   const download = matchPath(url.pathname, "/v1/workspaces/:workspaceId/exports/:exportId/download");
   if (download && method === "GET") {
     const workspaceId = validateId(download.workspaceId, "workspaceId");
-    authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
-    const exportRecord = context.controlPlane.getExportDownload(actor, workspaceId, validateId(download.exportId, "exportId"));
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    const exportRecord = await context.controlPlane.getExportDownload(actor, workspaceId, validateId(download.exportId, "exportId"));
     return sendJson(response, 200, exportDto(exportRecord));
   }
 
@@ -410,8 +423,8 @@ function normalizePrincipal(candidate) {
   return Object.freeze({ subject_id: subjectId, subject_type: candidate.subject_type, memberships: Object.freeze(memberships) });
 }
 
-function authorizeWorkspace(principal, workspaceId, allowedRoles, controlPlane) {
-  const role = controlPlane.getWorkspaceRole(principal.subject_id, workspaceId);
+async function authorizeWorkspace(principal, workspaceId, allowedRoles, controlPlane) {
+  const role = await controlPlane.getWorkspaceRole(principal.subject_id, workspaceId);
   if (role === null) throw new ApiError(404, "RESOURCE_NOT_FOUND", "Resource not found");
   if (role === "worker" || !allowedRoles.has(role)) {
     throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
@@ -628,12 +641,12 @@ function listDto(items) {
   return { items, next_cursor: null };
 }
 
-function principalDto(principal, controlPlane) {
+async function principalDto(principal, controlPlane) {
   const claims = new Map(principal.memberships.map((membership) => [membership.workspace_id, membership]));
   return {
     subject_id: principal.subject_id,
     subject_type: principal.subject_type,
-    memberships: controlPlane.listPrincipalMemberships(principal.subject_id).map(({ workspaceId, role }) => {
+    memberships: (await controlPlane.listPrincipalMemberships(principal.subject_id)).map(({ workspaceId, role }) => {
       const membership = { workspace_id: workspaceId, role };
       const scopes = claims.get(workspaceId)?.scopes;
       if (scopes) membership.scopes = [...scopes];

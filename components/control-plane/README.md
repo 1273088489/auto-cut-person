@@ -43,30 +43,79 @@ Runtime settings are `HOST` (default `127.0.0.1`), `PORT` (default `3000`),
 stop accepting connections, drain active requests, and then force-close at the
 configured bound. Repeated signals are idempotent.
 
-## Readiness and persistence
+## PostgreSQL persistence
 
-`/healthz` reports only process liveness. `/readyz` reports `http_listener` and
-`in_memory_repository`. The latter means this non-persistent NXT-003 mode can
-accept requests; it does not claim durable storage or PostgreSQL readiness.
-NXT-004 will replace this repository boundary with PostgreSQL and update the
-dependency evidence.
+The standalone runtime now uses PostgreSQL by default. Configure either
+`DATABASE_URL` or the standard `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER`
+settings. A password can come from `PGPASSWORD` or, preferably,
+`PGPASSWORD_FILE`; values are never logged. Pool and migration bounds are:
+
+- `PGPOOL_MAX` (default `10`)
+- `PGCONNECT_TIMEOUT_MS` (default `5000`)
+- `PGIDLE_TIMEOUT_MS` (default `30000`)
+- `MIGRATION_LOCK_TIMEOUT_MS` (default `10000`)
+- `MIGRATION_STATEMENT_TIMEOUT_MS` (default `60000`)
+
+Startup takes a PostgreSQL advisory lock, verifies the SHA-256 checksum of each
+previously applied migration, and applies pending migrations in filename order.
+The listener does not start until migration and connection checks pass.
+`/healthz` remains process liveness; `/readyz` reports `http_listener` and
+`postgresql_repository`. Shutdown marks readiness not-ready, drains HTTP, and
+then closes the pool. Idle pool errors fail readiness closed without logging
+the connection string or database error.
+
+`CONTROL_PLANE_REPOSITORY=memory` is restricted to unit/local synthetic tests.
+It is not durable readiness and must not be used for an application deployment.
+
+The PostgreSQL adapter stores workspace/project/revision/asset/task/approval,
+export, idempotency pointer, usage, and audit facts. Business writes, their
+audit entry, and the idempotency pointer commit in one transaction. Internal
+workers claim tasks with a monotonically increasing `lease_token`; renew and
+terminal updates require the current owner/token before both lease expiry and
+task deadline. Worker identity is an internal trusted-call input at this stage;
+binding it to an authenticated service principal belongs to the Worker service
+integration.
+
+Repository list methods use stable keyset ordering and indexed unique
+tie-breakers. The public v1 contract does not yet publish `cursor` or `limit`
+query parameters, so HTTP list operations retain their existing full-list and
+`next_cursor: null` behavior until the Contracts owner adds those parameters.
+
+Migration rollback is conditional. `003_control_persistence.down.sql` refuses
+to run after durable NXT-004 data, a worker membership, or a null object key has
+been written and wraps its schema/ledger changes in one transaction.
+`002_contract_reconciliation.down.sql` refuses canonical
+`in_progress`/`expired` state. Once those conditions exist, restore a verified
+backup using the Infra runbook instead of attempting lossy SQL rollback.
+Audit mutation triggers reject application-role `UPDATE`, `DELETE`, and
+`TRUNCATE`; database owners/superusers remain an operational trust boundary, so
+this is not a cryptographic WORM or external hash-chain guarantee.
+
+Migration 003 uses validating constraints, a legacy deadline backfill, and
+ordinary index builds. It is verified for the local first release and for a
+bounded maintenance window, not as a zero-downtime production rolling
+migration. A production rollout must split expand/validate/index phases and
+measure lock duration against real table sizes before deployment.
 
 ## Local verification
 
-The repository and runtime have no third-party dependencies:
+The runtime's only third-party dependency is the lockfile-pinned PostgreSQL
+client:
 
 ```sh
 npm run check
 npm test
+TEST_DATABASE_URL=postgres://... npm run test:integration
 ```
 
 Build the non-root image from the repository root so the shared sanitizer can
 be copied without duplicating contract code:
 
 ```sh
-docker build -f components/control-plane/Dockerfile -t auto-cut-control-plane:nxt-003 .
+docker build -f components/control-plane/Dockerfile -t auto-cut-control-plane:nxt-004 .
 ```
 
-The image runs as the upstream `node` user, binds `0.0.0.0:3000`, and checks
+The image installs the lockfile-pinned `pg` client, runs as the upstream `node`
+user, binds `0.0.0.0:3000`, and checks
 `http://127.0.0.1:3000/healthz` with Node's built-in `fetch`. No `npm install`
-or network access is needed for the build.
+is performed at container startup.

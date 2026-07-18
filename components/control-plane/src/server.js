@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createHttpService } from "./http.js";
+import { ControlPlane } from "./index.js";
+import { PostgresControlPlane } from "./postgres.js";
 
 const host = process.env.HOST ?? "127.0.0.1";
 const port = parsePositiveInteger(process.env.PORT ?? "3000", "PORT", { allowZero: true });
@@ -7,9 +9,17 @@ const shutdownTimeoutMs = parsePositiveInteger(process.env.SHUTDOWN_TIMEOUT_MS ?
 const verifyBearer = process.env.CONTROL_PLANE_AUTH_FILE
   ? createFileBearerVerifier(process.env.CONTROL_PLANE_AUTH_FILE)
   : async () => null;
+const controlPlane = createRuntimeControlPlane(process.env);
 
-const service = createHttpService({ host, port, shutdownTimeoutMs, verifyBearer });
-await service.start();
+const service = createHttpService({ controlPlane, host, port, shutdownTimeoutMs, verifyBearer });
+try {
+  await service.start();
+} catch {
+  process.stderr.write("Control Plane startup failed; check PostgreSQL configuration and availability.\n");
+  await controlPlane.close?.().catch(() => {});
+  process.exitCode = 1;
+  throw new Error("Control Plane startup failed");
+}
 
 let shutdownStarted = false;
 const shutdown = async () => {
@@ -38,6 +48,42 @@ export function createFileBearerVerifier(path) {
     entries.set(entry.token, structuredClone(entry.principal));
   }
   return async (token) => entries.has(token) ? structuredClone(entries.get(token)) : null;
+}
+
+export function createRuntimeControlPlane(environment) {
+  if (environment.CONTROL_PLANE_REPOSITORY === "memory") return new ControlPlane();
+  if (environment.CONTROL_PLANE_REPOSITORY && environment.CONTROL_PLANE_REPOSITORY !== "postgres") {
+    throw new Error("CONTROL_PLANE_REPOSITORY must be postgres or memory");
+  }
+  if (!environment.DATABASE_URL && !environment.PGHOST) {
+    throw new Error("DATABASE_URL or PGHOST is required for PostgreSQL persistence");
+  }
+  const password = environment.PGPASSWORD_FILE
+    ? readFileSync(environment.PGPASSWORD_FILE, "utf8").trim()
+    : environment.PGPASSWORD;
+  const poolOptions = {
+    max: parsePositiveInteger(environment.PGPOOL_MAX ?? "10", "PGPOOL_MAX"),
+    connectionTimeoutMillis: parsePositiveInteger(environment.PGCONNECT_TIMEOUT_MS ?? "5000", "PGCONNECT_TIMEOUT_MS"),
+    idleTimeoutMillis: parsePositiveInteger(environment.PGIDLE_TIMEOUT_MS ?? "30000", "PGIDLE_TIMEOUT_MS")
+  };
+  if (environment.DATABASE_URL) {
+    poolOptions.connectionString = environment.DATABASE_URL;
+    if (password) poolOptions.password = password;
+  }
+  else {
+    poolOptions.host = environment.PGHOST;
+    poolOptions.port = parsePositiveInteger(environment.PGPORT ?? "5432", "PGPORT");
+    poolOptions.database = environment.PGDATABASE;
+    poolOptions.user = environment.PGUSER;
+    if (password) poolOptions.password = password;
+  }
+  return new PostgresControlPlane({
+    poolOptions,
+    migrations: {
+      lockTimeoutMs: parsePositiveInteger(environment.MIGRATION_LOCK_TIMEOUT_MS ?? "10000", "MIGRATION_LOCK_TIMEOUT_MS"),
+      statementTimeoutMs: parsePositiveInteger(environment.MIGRATION_STATEMENT_TIMEOUT_MS ?? "60000", "MIGRATION_STATEMENT_TIMEOUT_MS")
+    }
+  });
 }
 
 function parsePositiveInteger(value, name, { allowZero = false } = {}) {
