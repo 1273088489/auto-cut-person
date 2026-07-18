@@ -36,14 +36,11 @@ test("task idempotency returns the original task and rejects divergent input", (
 test("task transitions enforce normalized state and bounded retries", () => {
   const { cp, owner, member, workspace } = setup();
   const task = cp.createTask(owner, { workspaceId: workspace.id, type: "render", idempotencyKey: "retry", maxRetries: 1 });
-  assert.throws(() => cp.updateTaskStatus(member, task.id, "running"), UnauthorizedError);
-  cp.updateTaskStatus(owner, task.id, "running", { source: "internal-worker" });
+  assert.throws(() => cp.updateTaskStatus(member, task.id, "in_progress"), UnauthorizedError);
+  cp.updateTaskStatus(owner, task.id, "in_progress", { source: "internal-worker" });
   cp.updateTaskStatus(owner, task.id, "failed", { source: "internal-worker" });
-  const retry = cp.updateTaskStatus(owner, task.id, "queued", { source: "control-plane" });
-  assert.equal(retry.retryCount, 1);
-  cp.updateTaskStatus(owner, task.id, "running");
-  cp.updateTaskStatus(owner, task.id, "failed");
-  assert.throws(() => cp.updateTaskStatus(owner, task.id, "queued"), ConflictError);
+  assert.throws(() => cp.updateTaskStatus(owner, task.id, "queued", { source: "control-plane" }), ConflictError);
+  assert.equal(cp.getTask(owner, task.id).status, "failed");
 });
 
 test("optional task associations reject blank identifiers", () => {
@@ -69,7 +66,7 @@ test("task API and audit boundaries sanitize nested error diagnostics", () => {
   const { cp, owner, workspace } = setup();
   const canary = ["SENSITIVE_", "CANARY"].join("");
   const task = cp.createTask(owner, { workspaceId: workspace.id, type: "render", idempotencyKey: "sanitized" });
-  const updated = cp.updateTaskStatus(owner, task.id, "running", {
+  const updated = cp.updateTaskStatus(owner, task.id, "in_progress", {
     source: "internal-worker",
     detail: {
       message: "token=" + canary,

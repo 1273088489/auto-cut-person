@@ -1,0 +1,193 @@
+openapi: 3.1.0
+info:
+  title: AUTO-cut Control Plane HTTP Contract
+  version: 1.0.0
+  description: >-
+    Versioned workspace API. The authenticated principal is supplied by the
+    bearer token; callers cannot choose actor or user fields in request bodies.
+servers:
+  - url: https://control-plane.auto-cut.invalid
+    description: Synthetic contract server; no live service
+tags:
+  - name: identity
+  - name: workspace
+  - name: project
+  - name: asset
+  - name: task
+  - name: approval
+  - name: export
+  - name: health
+paths:
+  /healthz:
+    get:
+      operationId: health
+      tags: [health]
+      security: []
+      responses:
+        '200': { description: Process is alive, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Health' } } } }
+  /readyz:
+    get:
+      operationId: readiness
+      tags: [health]
+      security: []
+      responses:
+        '200': { description: Dependencies are ready, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Readiness' } } } }
+        '503': { description: A dependency is not ready, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Readiness' } } } }
+  /v1/principal:
+    get:
+      operationId: getPrincipal
+      tags: [identity]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Authenticated subject and workspace roles, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Principal' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/workspaces:
+    post:
+      operationId: createWorkspace
+      tags: [workspace]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, minLength: 1, maxLength: 200 } } } } } }
+      responses:
+        '201': { description: Workspace created, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Workspace' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+  /v1/workspaces/{workspaceId}/projects:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
+    get:
+      operationId: listProjects
+      tags: [project]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Projects, content: { application/json: { schema: { allOf: [{ $ref: '../../schemas/v1/control-plane.schema.json#/$defs/List' }, { type: object, properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Project' } } } }] } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createProject
+      tags: [project]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, minLength: 1, maxLength: 200 }, description: { type: string, maxLength: 2000 } } } } } }
+      responses:
+        '201': { description: Project created, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Project' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+  /v1/workspaces/{workspaceId}/projects/{projectId}/revisions:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }]
+    get:
+      operationId: listRevisions
+      tags: [project]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Revisions, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Revision' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createRevision
+      tags: [project]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/IfMatch' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [manifest], properties: { manifest: { type: object, additionalProperties: true } } } } } }
+      responses:
+        '201': { description: Revision created, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Revision' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StaleRevision' }
+  /v1/workspaces/{workspaceId}/assets:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
+    post:
+      operationId: createAsset
+      tags: [asset]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [project_id, kind], properties: { project_id: { type: string }, kind: { type: string, enum: [image, video, audio, document] }, upload_intent: { type: object, additionalProperties: false, required: [content_type, byte_size], properties: { content_type: { type: string }, byte_size: { type: integer, minimum: 1 } } }, metadata: { type: object, additionalProperties: true } } } } } }
+      responses:
+        '201': { description: Asset recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Asset' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+  /v1/workspaces/{workspaceId}/tasks:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
+    get:
+      operationId: listTasks
+      tags: [task]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Tasks, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createTask
+      tags: [task]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [type, revision_id], properties: { type: { type: string, enum: [generation, render, export] }, project_id: { type: string }, revision_id: { type: string }, input: { type: object, additionalProperties: true } } } } } }
+      responses:
+        '202': { description: Task queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+  /v1/workspaces/{workspaceId}/tasks/{taskId}/cancel:
+    post:
+      operationId: cancelTask
+      tags: [task]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/TaskId' }]
+      responses:
+        '202': { description: Cancellation accepted, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/TaskNotCancellable' }
+  /v1/workspaces/{workspaceId}/approvals:
+    post:
+      operationId: recordApproval
+      tags: [approval]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id], properties: { revision_id: { type: string }, render_task_id: { type: string } } } } } }
+      responses:
+        '201': { description: Approval recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Approval' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StaleRevision' }
+  /v1/workspaces/{workspaceId}/exports:
+    post:
+      operationId: createExport
+      tags: [export]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id, approval_id], properties: { revision_id: { type: string }, render_task_id: { type: string }, approval_id: { type: string }, profile: { type: string } } } } } }
+      responses:
+        '202': { description: Export queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ApprovalRequired' }
+  /v1/workspaces/{workspaceId}/exports/{exportId}/download:
+    get:
+      operationId: getExportDownload
+      tags: [export]
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ExportId' }]
+      responses:
+        '200': { description: Export metadata and short-lived private URL, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Export' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/DependencyUnavailable' }
+components:
+  parameters:
+    WorkspaceId: { name: workspaceId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+    ProjectId: { name: projectId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+    TaskId: { name: taskId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+    ExportId: { name: exportId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 256 } }
+    IfMatch: { name: If-Match, in: header, required: false, description: Expected resource version, schema: { type: string, pattern: '^"[0-9]+"$' } }
+  responses:
+    BadRequest: { description: Invalid request, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    Unauthorized: { description: Missing or invalid authentication, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    NotFound: { description: Resource is absent or not visible in the workspace, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    IdempotencyConflict: { description: Idempotency key fingerprint conflict, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    StaleRevision: { description: Revision or version precondition failed, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    ApprovalRequired: { description: Exact revision/render approval is required, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    TaskNotCancellable: { description: Task is terminal, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    DependencyUnavailable: { description: Required dependency is unavailable, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: opaque }
+x-contract-rules:
+  contract_version: v1
+  principal_source: authenticated bearer subject; never request body
+  state_schema: ../../schemas/v1/task-state.schema.json
+  sensitive-fields: [provider_credentials, raw_provider_response, signed_provider_url]

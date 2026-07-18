@@ -9,7 +9,7 @@
       "required": ["event_id", "event_type", "schema_version", "occurred_at", "producer", "workspace_id", "subject", "data"],
       "properties": {
         "event_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "event_type": { "type": "string", "enum": ["generation.job.created", "generation.job.state_changed", "generation.job.completed", "generation.job.failed"] },
+        "event_type": { "type": "string", "enum": ["generation.job.created", "generation.job.state_changed", "generation.job.completed", "generation.job.failed", "task.created", "task.state_changed", "revision.created", "approval.recorded", "approval.revoked", "export.created", "export.state_changed"] },
         "schema_version": { "type": "string", "const": "1.0" },
         "occurred_at": { "type": "string", "format": "date-time" },
         "producer": { "type": "string", "enum": ["control-plane", "media-worker", "new-api-gateway"] },
@@ -27,6 +27,10 @@
             "previous_state": { "type": "string", "enum": ["queued", "in_progress", "succeeded", "failed", "cancelled", "expired"] },
             "state": { "type": "string", "enum": ["queued", "in_progress", "succeeded", "failed", "cancelled", "expired"] },
             "attempt": { "type": "integer", "minimum": 1 },
+            "revision_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "approval_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "export_id": { "type": "string", "minLength": 1, "maxLength": 128 },
             "result": { "$ref": "./generation.schema.json#/$defs/GenerationResult" },
             "error": { "$ref": "./error.schema.json#/$defs/Error" }
           }

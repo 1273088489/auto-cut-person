@@ -18,7 +18,7 @@ test("Agnes stores both IDs and polls status/result with video_id", async () => 
   const provider = new AgnesVideoProvider({ transport, webhookSecret: "synthetic-test-secret" });
   const reference = await provider.submit({
     kind: "video",
-    model: "agnes-video-v2.0",
+    model: "agnes-video-v2",
     prompt: "Synthetic prompt",
     duration_seconds: 5,
     aspect_ratio: "9:16"
@@ -128,7 +128,7 @@ test("webhook signature is checked against the original bytes before JSON parsin
   const signature = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
   const event = await provider.verifyWebhook(rawBody, { "X-Agnes-Signature": signature });
   assert.equal(event.eventId, "event-fixture-001");
-  assert.equal(event.state, "succeeded");
+  assert.equal(event.state, "completed");
   await assert.rejects(
     provider.verifyWebhook(Buffer.from(`${rawBody.toString()} `), { "x-agnes-signature": signature }),
     { code: "AUTHENTICATION_FAILED" }

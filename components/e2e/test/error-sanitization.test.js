@@ -84,7 +84,7 @@ test("normalized error, API, log, audit, DLQ and fixtures reject the synthetic c
     type: "video",
     idempotencyKey: "control-security-001"
   });
-  const apiTask = plane.updateTaskStatus(actor, task.id, "running", {
+  const apiTask = plane.updateTaskStatus(actor, task.id, "in_progress", {
     source: "media-worker",
     detail: { error: normalized.error, password: canary, headers: { Authorization: "Bearer " + canary } }
   });

@@ -102,7 +102,7 @@ paths:
     post:
       operationId: cancelGeneration
       tags: [generation]
-      summary: Request cancellation of a queued or running job
+      summary: Request cancellation of a queued or in-progress job
       security: [{ bearerAuth: [] }]
       responses:
         '202':
@@ -216,6 +216,7 @@ components:
       scheme: bearer
       bearerFormat: opaque
 x-contract-rules:
+  contract_version: v1
   state-machine:
     initial: queued
     transitions:
@@ -229,3 +230,4 @@ x-contract-rules:
     - provider_credentials
     - raw_provider_response
     - signed_provider_url
+  provider-completion: Provider `completed` is output-ready only; public `succeeded` requires validated private persistence and a committed receipt.

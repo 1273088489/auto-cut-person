@@ -11,8 +11,10 @@ Primary owner: `ai-engineer`.
 `src/provider.js` defines the provider-neutral `submit`, `status`, `result`,
 `cancel`, and `verifyWebhook` boundary. `AgnesVideoProvider` keeps both the
 provider `task_id` and `video_id`, and status/result polling always uses the
-URL-encoded `video_id`. All fixtures are synthetic; this component does not
-make a real provider call or contain a provider key.
+URL-encoded `video_id`. Provider `completed` means output-ready; only the
+worker's validated private receipt becomes product `succeeded`. All fixtures
+are synthetic; this component does not make a real provider call or contain a
+provider key.
 
 The local stores and queue are deterministic in-memory adapters for tests. They
 model the required production semantics but are not durable across process

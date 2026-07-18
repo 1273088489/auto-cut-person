@@ -27,6 +27,7 @@ export class Provider {
 export const PROVIDER_STATES = Object.freeze([
   "queued",
   "in_progress",
+  "completed",
   "succeeded",
   "failed",
   "cancelled",
