@@ -1,0 +1,15 @@
+{
+  "version": "1.0",
+  "provider": "agnes",
+  "source": "components/media-worker/fixtures/agnes",
+  "cases": [
+    { "fixture": "video.poll.queued.json", "state": "queued" },
+    { "fixture": "video.poll.in-progress.json", "state": "in_progress" },
+    { "fixture": "video.poll.completed.json", "state": "succeeded" },
+    { "fixture": "video.poll.failed.json", "state": "failed" },
+    { "fixture": "synthetic-cancel", "state": "cancelled" },
+    { "fixture": "synthetic-deadline", "state": "expired" },
+    { "fixture": "synthetic-duplicate-event", "state": "deduplicated" }
+  ],
+  "redaction": "No provider key, signed URL, or complete provider response is stored here."
+}

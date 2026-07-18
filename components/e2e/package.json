@@ -1,0 +1,22 @@
+{
+  "name": "@auto-cut/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-isolation=none test/*.test.js",
+    "test:contracts": "node --test --test-isolation=none test/contracts.test.js",
+    "test:worker": "node --test --test-isolation=none test/provider-replay.test.js",
+    "test:control-plane": "node --test --test-isolation=none test/control-plane-recovery.test.js",
+    "test:renderer": "node --test --test-isolation=none test/renderer-media.test.js",
+    "test:web": "playwright test --config=playwright.config.mjs",
+    "test:smoke": "node --test --test-isolation=none test/real-provider-smoke.test.js"
+  },
+  "engines": { "node": ">=20" },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "yaml": "^2.8.1"
+  }
+}
