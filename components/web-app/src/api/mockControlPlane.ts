@@ -127,7 +127,7 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
       if (candidateId !== data.selectedCandidateId) throw new ControlPlaneApiError("请先确认候选方案", "request");
       data.render = {
         id: `task-${Date.now()}`,
-        state: "running",
+        state: "in_progress",
         stages: [
           { id: "prepare", label: "整理素材", state: "complete" },
           { id: "compose", label: "合成画面", state: "active" },

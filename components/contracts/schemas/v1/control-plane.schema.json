@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.auto-cut.invalid/schemas/v1/control-plane.schema.json",
+  "title": "Control Plane HTTP resources",
+  "type": "object",
+  "$defs": {
+    "Id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "Timestamp": { "type": "string", "format": "date-time" },
+    "Version": { "type": "integer", "minimum": 1 },
+    "Principal": {
+      "type": "object", "additionalProperties": false, "required": ["subject_id", "subject_type", "memberships"],
+      "properties": {
+        "subject_id": { "$ref": "#/$defs/Id" },
+        "subject_type": { "type": "string", "enum": ["user", "service"] },
+        "memberships": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["workspace_id", "role"], "properties": { "workspace_id": { "$ref": "#/$defs/Id" }, "role": { "type": "string", "enum": ["owner", "admin", "member", "viewer", "worker"] }, "scopes": { "type": "array", "items": { "type": "string" } } } } }
+      }
+    },
+    "Workspace": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "created_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "name": { "type": "string", "minLength": 1, "maxLength": 200 }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "Project": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "name", "version", "created_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "name": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": { "type": "string", "maxLength": 2000 }, "version": { "$ref": "#/$defs/Version" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "Revision": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "project_id", "version", "manifest", "created_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "version": { "$ref": "#/$defs/Version" }, "manifest": { "type": "object", "additionalProperties": true }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "Asset": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "project_id", "kind", "metadata", "created_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "kind": { "type": "string", "enum": ["image", "video", "audio", "document"] }, "metadata": { "type": "object", "additionalProperties": true }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "Task": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "type", "state", "revision_id", "attempt", "created_at", "updated_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "parent_task_id": { "$ref": "#/$defs/Id" }, "type": { "type": "string", "enum": ["generation", "render", "export"] }, "state": { "$ref": "./task-state.schema.json" }, "attempt": { "type": "integer", "minimum": 1 }, "created_at": { "$ref": "#/$defs/Timestamp" }, "updated_at": { "$ref": "#/$defs/Timestamp" }, "result": { "type": "object", "additionalProperties": true }, "error": { "$ref": "./error.schema.json#/$defs/Error" } }
+    },
+    "Approval": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "state", "created_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "state": { "type": "string", "enum": ["approved", "revoked"] }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "Export": {
+      "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "approval_id", "state", "created_at"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "approval_id": { "$ref": "#/$defs/Id" }, "state": { "$ref": "./task-state.schema.json" }, "download_url": { "type": "string", "format": "uri", "pattern": "^https://" }, "download_url_expires_at": { "$ref": "#/$defs/Timestamp" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "List": { "type": "object", "additionalProperties": false, "required": ["items"], "properties": { "items": { "type": "array", "items": {} }, "next_cursor": { "type": ["string", "null"], "maxLength": 256 } } },
+    "Health": { "type": "object", "additionalProperties": false, "required": ["status"], "properties": { "status": { "const": "ok" } } },
+    "Readiness": { "type": "object", "additionalProperties": false, "required": ["status", "dependencies"], "properties": { "status": { "type": "string", "enum": ["ready", "not_ready"] }, "dependencies": { "type": "object", "additionalProperties": { "type": "string", "enum": ["ready", "not_ready"] } } } }
+  }
+}

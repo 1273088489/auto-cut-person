@@ -1,5 +1,5 @@
 export type LoadState = "loading" | "ready" | "empty" | "error" | "unauthorized";
-export type TaskState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type TaskState = "queued" | "in_progress" | "succeeded" | "failed" | "cancelled" | "expired";
 
 export interface Project {
   id: string;

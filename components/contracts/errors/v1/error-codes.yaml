@@ -13,9 +13,33 @@ codes:
     retryable: false
     http_status: 401
     owner: gateway
+  AUTHENTICATION_REQUIRED:
+    retryable: false
+    http_status: 401
+    owner: control-plane
   PERMISSION_DENIED:
     retryable: false
     http_status: 403
+    owner: control-plane
+  RESOURCE_NOT_FOUND:
+    retryable: false
+    http_status: 404
+    owner: control-plane
+  IDEMPOTENCY_CONFLICT:
+    retryable: false
+    http_status: 409
+    owner: control-plane
+  INVALID_STATE_TRANSITION:
+    retryable: false
+    http_status: 409
+    owner: control-plane
+  APPROVAL_REQUIRED:
+    retryable: false
+    http_status: 409
+    owner: control-plane
+  STALE_REVISION:
+    retryable: false
+    http_status: 409
     owner: control-plane
   RATE_LIMITED:
     retryable: true
@@ -41,6 +65,14 @@ codes:
     retryable: false
     http_status: 409
     owner: media-worker
+  TASK_NOT_CANCELLABLE:
+    retryable: false
+    http_status: 409
+    owner: control-plane
+  DEPENDENCY_UNAVAILABLE:
+    retryable: true
+    http_status: 503
+    owner: control-plane
   OUTPUT_VALIDATION_FAILED:
     retryable: false
     http_status: 502

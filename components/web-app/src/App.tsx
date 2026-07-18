@@ -79,10 +79,11 @@ function formatDate(value: string) {
 function statusLabel(state: RenderJob["state"] | ExportRecord["state"]) {
   return {
     queued: "排队中",
-    running: "处理中",
+    in_progress: "处理中",
     succeeded: "已完成",
     failed: "未完成",
-    cancelled: "已取消"
+    cancelled: "已取消",
+    expired: "已过期"
   }[state];
 }
 
@@ -456,7 +457,7 @@ function RenderView({ render, selectedId, onStart, onRetry, onNavigate }: {
       ) : (
         <section className="render-status" aria-labelledby="render-title" aria-live="polite">
           <div className={`render-state ${render.state}`}>
-            <span aria-hidden="true">{render.state === "succeeded" ? <CheckCircle2 /> : render.state === "failed" ? <AlertCircle /> : <LoaderCircle className={render.state === "running" ? "spin" : ""} />}</span>
+            <span aria-hidden="true">{render.state === "succeeded" ? <CheckCircle2 /> : render.state === "failed" || render.state === "expired" ? <AlertCircle /> : <LoaderCircle className={render.state === "in_progress" ? "spin" : ""} />}</span>
             <div><p id="render-title">{statusLabel(render.state)}</p><strong>{render.detail}</strong><small>更新于 {formatDate(render.updatedAt)}</small></div>
           </div>
           <ol className="render-stages">

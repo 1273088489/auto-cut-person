@@ -11,6 +11,10 @@ Primary owner: `api-platform-engineer`.
 
 - `openapi/v1/openapi.yaml` is the versioned HTTP contract. It references the
   schemas in `schemas/v1/` and exposes only normalized provider operations.
+- `openapi/v1/control-plane.openapi.yaml` is the versioned workspace HTTP
+  contract consumed by Control Plane and Web. It defines the authenticated
+  principal, workspace-scoped resources, health/readiness, idempotency, and
+  unified errors without exposing storage keys or provider fields.
 - `schemas/v1/` contains JSON Schema Draft 2020-12 documents for generation
   requests/responses, jobs, events, provider capabilities, and errors.
 - `fixtures/v1/` contains deterministic, redacted examples for contract and
@@ -39,6 +43,9 @@ expired     -> (terminal)
 
 `failed`, `cancelled`, and `expired` are terminal. A retry creates a new
 attempt while retaining the same idempotency key and recording the original
-job in `parent_job_id`. Event `data` is a closed normalized object (state,
-attempt, result, or error); Provider payloads, credentials, and signed URLs
-are not permitted in the event contract.
+job in `parent_job_id`; a failed task is never requeued in place. Provider
+`completed` is an output-ready signal only. The Worker may publish public
+`succeeded` after media validation, private object persistence, and a committed
+receipt. Event `data` is a closed normalized object (state, resource IDs,
+attempt, result, or error); Provider payloads, credentials, and signed URLs are
+not permitted in the event contract.

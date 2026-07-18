@@ -7,7 +7,10 @@ const STATUS_MAP = Object.freeze({
   in_progress: "in_progress",
   processing: "in_progress",
   running: "in_progress",
-  completed: "succeeded",
+  // Provider completion means output is available, not product success. The
+  // worker publishes succeeded only after validation, private persistence,
+  // and a committed receipt.
+  completed: "completed",
   failed: "failed",
   cancelled: "cancelled"
 });
@@ -54,7 +57,7 @@ export class AgnesVideoProvider extends Provider {
     const videoId = requiredString(reference?.videoId, "video_id");
     const response = await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`);
     const raw = normalizeStatus(response?.status ?? response?.state);
-    if (STATUS_MAP[raw] !== "succeeded") {
+    if (STATUS_MAP[raw] !== "completed") {
       throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result is not complete");
     }
     const temporaryUrl = validateTemporaryUrl(response?.result_url ?? response?.video_url ?? response?.url);

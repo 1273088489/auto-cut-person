@@ -4,20 +4,22 @@
  */
 export const TASK_STATES = Object.freeze([
   "queued",
-  "running",
+  "in_progress",
   "succeeded",
   "failed",
-  "cancelled"
+  "cancelled",
+  "expired"
 ]);
 
-export const TERMINAL_TASK_STATES = new Set(["succeeded", "failed", "cancelled"]);
+export const TERMINAL_TASK_STATES = new Set(["succeeded", "failed", "cancelled", "expired"]);
 
 export const TASK_STATE_TRANSITIONS = Object.freeze({
-  queued: new Set(["running", "cancelled"]),
-  running: new Set(["succeeded", "failed", "cancelled"]),
+  queued: new Set(["in_progress", "failed", "cancelled", "expired"]),
+  in_progress: new Set(["succeeded", "failed", "cancelled", "expired"]),
   succeeded: new Set(),
-  failed: new Set(["queued", "cancelled"]),
-  cancelled: new Set()
+  failed: new Set(),
+  cancelled: new Set(),
+  expired: new Set()
 });
 
 /**
