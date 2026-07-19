@@ -64,6 +64,13 @@ const readyWorkspace = (): WorkspaceData => ({
     updatedAt: "2026-07-18T03:12:00.000Z"
   },
   preview: null,
+  approval: {
+    id: "approval-demo",
+    revisionId: "revision-demo",
+    renderTaskId: "task-render-demo",
+    state: "approved",
+    decidedAt: "2026-07-18T03:14:00.000Z"
+  },
   exports: [
     { id: "export-1", name: "巷口牛肉面_午市套餐_竖版.mp4", profile: "竖版 1080 × 1920", state: "succeeded", createdAt: "2026-07-17T08:26:00.000Z", sizeLabel: "28.4 MB" },
     { id: "export-2", name: "巷口牛肉面_午市套餐_方形.mp4", profile: "方形 1080 × 1080", state: "failed", createdAt: "2026-07-16T09:05:00.000Z" }
@@ -79,7 +86,7 @@ export interface MockOptions {
 export function createMockControlPlane(options: MockOptions = {}): ControlPlaneApi {
   const delay = options.delay ?? 180;
   const data = options.initialState === "empty"
-    ? { ...readyWorkspace(), project: null, assets: [], scenes: [], selectedCandidateId: null, render: null, exports: [] }
+    ? { ...readyWorkspace(), project: null, assets: [], scenes: [], selectedCandidateId: null, render: null, approval: null, exports: [] }
     : readyWorkspace();
   let loadAttempts = 0;
 
@@ -117,7 +124,15 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
     },
     async saveStoryboard(scenes) {
       await pause(delay);
+      if (scenes.length === data.scenes.length && scenes.every((scene, index) => {
+        const current = data.scenes[index];
+        return current.id === scene.id && current.purpose === scene.purpose && current.duration === scene.duration && current.visual === scene.visual && current.narration === scene.narration;
+      })) return clone(scenes);
       data.scenes = clone(scenes);
+      data.render = null;
+      data.preview = null;
+      data.approval = null;
+      data.exports = data.exports.map((record) => record.state === "succeeded" ? { ...record, state: "expired" } : record);
       return clone(data.scenes);
     },
     async selectCandidate(candidateId) {
@@ -125,7 +140,12 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
       if (!data.candidates.some((candidate) => candidate.id === candidateId)) {
         throw new ControlPlaneApiError("候选方案不存在", "request");
       }
+      if (data.selectedCandidateId === candidateId) return candidateId;
       data.selectedCandidateId = candidateId;
+      data.render = null;
+      data.preview = null;
+      data.approval = null;
+      data.exports = data.exports.map((record) => record.state === "succeeded" ? { ...record, state: "expired" } : record);
       return candidateId;
     },
     async startRender(candidateId) {
@@ -144,6 +164,7 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
         updatedAt: new Date().toISOString()
       };
       data.hasActiveTasks = true;
+      data.approval = null;
       return clone(data.render);
     },
     async retryRender() {
@@ -151,11 +172,28 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
       if (!data.render || data.render.state !== "failed") throw new ControlPlaneApiError("当前任务无需重试", "request");
       data.render = { ...data.render, state: "queued", detail: "已重新加入队列", updatedAt: new Date().toISOString() };
       data.hasActiveTasks = true;
+      data.approval = null;
       return clone(data.render);
+    },
+    async recordApproval(decision) {
+      await pause(delay);
+      if (data.render?.state !== "succeeded") throw new ControlPlaneApiError("预览完成后才能提交审核", "request");
+      if (data.approval) throw new ControlPlaneApiError("当前预览已存在审核决定", "request");
+      data.approval = {
+        id: `approval-${Date.now()}`,
+        revisionId: "revision-demo",
+        renderTaskId: data.render.id,
+        state: decision,
+        decidedAt: new Date().toISOString()
+      };
+      return clone(data.approval);
     },
     async createExport() {
       await pause(delay);
       if (data.render?.state !== "succeeded") throw new ControlPlaneApiError("预览完成后才能导出", "request");
+      if (data.approval?.state !== "approved" || data.approval.renderTaskId !== data.render.id) {
+        throw new ControlPlaneApiError("当前 revision 与预览尚未获得服务端批准", "request");
+      }
       const record: ExportRecord = {
         id: `export-${Date.now()}`,
         name: `${data.project?.name ?? "商家视频"}_竖版.mp4`,

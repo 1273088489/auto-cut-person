@@ -1,4 +1,5 @@
 import type {
+  ApprovalRecord,
   Asset,
   Candidate,
   ControlPlaneApi,
@@ -80,10 +81,17 @@ interface HttpExport {
   profile?: string;
   name?: string;
   download_url?: string;
+  error?: { message?: string };
   created_at: string;
 }
 
-interface HttpApproval { id: string; revision_id: string; render_task_id: string; state: string }
+interface HttpApproval {
+  id: string;
+  revision_id: string;
+  render_task_id: string;
+  state: ApprovalRecord["state"];
+  created_at?: string;
+}
 
 const TERMINAL_TASKS = new Set<TaskState>(["succeeded", "failed", "cancelled", "expired"]);
 
@@ -110,6 +118,12 @@ const idempotency = (factory: () => string) => {
   if (value.length < 8) throw new TypeError("idFactory must return an idempotency key of at least 8 characters");
   return value;
 };
+
+const scenesEqual = (left: StoryboardScene[], right: StoryboardScene[]) =>
+  left.length === right.length && left.every((scene, index) => {
+    const other = right[index];
+    return scene.id === other.id && scene.purpose === other.purpose && scene.duration === other.duration && scene.visual === other.visual && scene.narration === other.narration;
+  });
 
 const toPreview = (media: HttpAsset["media"]): PreviewMedia | undefined => media && ({
   previewUrl: requireHttpsUrl(media.preview_url, "preview_url"),
@@ -144,10 +158,22 @@ const toRender = (task: HttpTask | undefined, assets: Map<string, Asset>): Rende
 
 const toExport = (value: HttpExport): ExportRecord => ({
   id: value.id,
+  revisionId: value.revision_id,
+  renderTaskId: value.render_task_id,
+  approvalId: value.approval_id,
   name: value.name ?? `导出 ${value.id}`,
   profile: value.profile ?? "默认规格",
   state: value.state,
-  createdAt: value.created_at
+  createdAt: value.created_at,
+  ...(value.error?.message ? { errorMessage: value.error.message } : {})
+});
+
+const toApproval = (value: HttpApproval): ApprovalRecord => ({
+  id: value.id,
+  revisionId: value.revision_id,
+  renderTaskId: value.render_task_id,
+  state: value.state,
+  ...(value.created_at ? { decidedAt: value.created_at } : {})
 });
 
 export function createHttpControlPlane(options: HttpControlPlaneOptions): ControlPlaneApi {
@@ -157,7 +183,7 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
   const makeId = options.idFactory ?? (() => globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const openDownload = options.openDownload ?? ((url: string) => window.location.assign(url));
   const assetNames = new Map<string, string>();
-  const state: { project?: Project; revision?: HttpRevision; scenes: StoryboardScene[]; candidates: Candidate[]; selected: string | null; renderTaskId?: string } = {
+  const state: { project?: Project; revision?: HttpRevision; approval?: ApprovalRecord; scenes: StoryboardScene[]; candidates: Candidate[]; selected: string | null; renderTaskId?: string } = {
     scenes: [], candidates: [], selected: null
   };
 
@@ -184,10 +210,11 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
   const path = (suffix: string) => `/v1/workspaces/${workspaceId}${suffix}`;
 
   async function loadWorkspace(signal?: AbortSignal): Promise<WorkspaceData> {
-    const [projects, assetsResponse, tasks, exports] = await Promise.all([
+    const [projects, assetsResponse, tasks, approvals, exports] = await Promise.all([
       request<{ items: Array<{ id: string; name: string; description?: string; version: number; created_at: string }> }>(path("/projects"), { signal }),
       request<{ items: HttpAsset[] }>(path("/assets"), { signal }),
       request<{ items: HttpTask[] }>(path("/tasks"), { signal }),
+      request<{ items: HttpApproval[] }>(path("/approvals"), { signal }),
       request<{ items: HttpExport[] }>(path("/exports"), { signal })
     ]);
     const projectDto = options.projectId
@@ -202,25 +229,38 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     } : null;
     const assets = assetsResponse.items.map((asset) => toAsset(asset, assetNames));
     const assetMap = new Map(assets.map((asset) => [asset.id, asset]));
+    let projectRevisions: HttpRevision[] = [];
     let revision: HttpRevision | undefined;
     if (projectDto) {
       const revisions = await request<{ items: HttpRevision[] }>(path(`/projects/${encodeURIComponent(projectDto.id)}/revisions`), { signal });
-      revision = [...revisions.items].sort((a, b) => b.version - a.version)[0];
+      projectRevisions = revisions.items;
+      revision = [...projectRevisions].sort((a, b) => b.version - a.version)[0];
     }
+    const projectRevisionIds = new Set(projectRevisions.map((item) => item.id));
+    const projectTasks = tasks.items.filter((task) =>
+      (projectDto && task.project_id === projectDto.id) || (task.revision_id ? projectRevisionIds.has(task.revision_id) : false));
     const projection = revision?.projection;
-    const renderTask = tasks.items.find((task) => task.id === projection?.render_task_id)
-      ?? tasks.items.filter((task) => task.type === "render" && (!projectDto || task.project_id === projectDto.id)).sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+    const currentRenderTasks = revision
+      ? projectTasks.filter((task) => task.type === "render" && task.revision_id === revision.id)
+      : [];
+    const renderTask = [...currentRenderTasks].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
     const render = toRender(renderTask, assetMap);
     const preview = renderTask?.preview_asset_id ? assetMap.get(renderTask.preview_asset_id)?.preview ?? null : null;
+    const approvalDto = revision && renderTask
+      ? approvals.items.find((item) => item.revision_id === revision.id && item.render_task_id === renderTask.id)
+      : undefined;
+    const approval = approvalDto ? toApproval(approvalDto) : null;
     state.project = project ?? undefined;
     state.revision = revision;
     state.scenes = projection?.scenes ?? [];
     state.candidates = projection?.candidates ?? [];
     state.selected = projection?.selected_candidate_id ?? null;
     state.renderTaskId = renderTask?.id;
-    const mappedExports = exports.items.map(toExport);
-    const hasActiveTasks = tasks.items.some((task) => !TERMINAL_TASKS.has(task.state));
-    return { project, assets, scenes: state.scenes, candidates: state.candidates, selectedCandidateId: state.selected, render, preview, exports: mappedExports, hasActiveTasks };
+    state.approval = approval ?? undefined;
+    const projectExports = exports.items.filter((record) => projectRevisionIds.has(record.revision_id));
+    const mappedExports = projectExports.map(toExport);
+    const hasActiveTasks = projectTasks.some((task) => !TERMINAL_TASKS.has(task.state)) || projectExports.some((record) => !TERMINAL_TASKS.has(record.state));
+    return { project, assets, scenes: state.scenes, candidates: state.candidates, selectedCandidateId: state.selected, render, preview, approval, exports: mappedExports, hasActiveTasks };
   }
 
   async function createRevision(): Promise<HttpRevision> {
@@ -230,12 +270,18 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
       method: "POST", body: JSON.stringify(body), headers: state.project ? { "If-Match": `"${state.project.version ?? 1}"` } : undefined
     }, true);
     state.revision = revision;
-    state.project = { ...state.project, version: revision.version };
+    // The Control Plane increments the project version after allocating the revision version.
+    state.project = { ...state.project, version: revision.version + 1 };
+    state.renderTaskId = revision.projection?.render_task_id ?? undefined;
+    state.approval = undefined;
     return revision;
   }
 
   async function taskToRender(task: HttpTask): Promise<RenderJob> {
-    if (task.type === "render") state.renderTaskId = task.id;
+    if (task.type === "render") {
+      state.renderTaskId = task.id;
+      state.approval = undefined;
+    }
     return toRender(task, new Map()) ?? { id: task.id, state: task.state, stages: [], detail: "正在处理", updatedAt: task.updated_at };
   }
 
@@ -274,9 +320,15 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
       }
       return uploaded;
     },
-    async saveStoryboard(scenes) { state.scenes = scenes; await createRevision(); return scenes; },
+    async saveStoryboard(scenes) {
+      if (scenesEqual(state.scenes, scenes)) return scenes;
+      state.scenes = scenes;
+      await createRevision();
+      return scenes;
+    },
     async selectCandidate(candidateId) {
       if (!state.candidates.some((candidate) => candidate.id === candidateId)) throw new ControlPlaneApiError("候选方案不存在", "request");
+      if (state.selected === candidateId) return candidateId;
       state.selected = candidateId; await createRevision(); return candidateId;
     },
     async startGeneration() {
@@ -295,12 +347,23 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
       const task = await request<HttpTask>(path(`/tasks/${encodeURIComponent(state.renderTaskId)}/retry`), { method: "POST" }, true);
       return taskToRender(task);
     },
+    async recordApproval(decision) {
+      const revision = state.revision;
+      if (!revision || !state.renderTaskId) throw new ControlPlaneApiError("预览完成后才能提交审核", "request");
+      const approval = await request<HttpApproval>(path("/approvals"), {
+        method: "POST",
+        body: JSON.stringify({ revision_id: revision.id, render_task_id: state.renderTaskId, decision })
+      }, true);
+      state.approval = toApproval(approval);
+      return state.approval;
+    },
     async createExport() {
       const revision = state.revision;
       if (!revision || !state.renderTaskId) throw new ControlPlaneApiError("预览完成后才能导出", "request");
-      const approvals = await request<{ items: HttpApproval[] }>(path("/approvals"));
-      let approval = approvals.items.find((item) => item.revision_id === revision.id && item.render_task_id === state.renderTaskId && item.state === "approved");
-      if (!approval) approval = await request<HttpApproval>(path("/approvals"), { method: "POST", body: JSON.stringify({ revision_id: revision.id, render_task_id: state.renderTaskId }) }, true);
+      const approval = state.approval;
+      if (!approval || approval.state !== "approved" || approval.revisionId !== revision.id || approval.renderTaskId !== state.renderTaskId) {
+        throw new ControlPlaneApiError("当前 revision 与预览尚未获得服务端批准", "request");
+      }
       const created = await request<HttpExport>(path("/exports"), { method: "POST", body: JSON.stringify({ revision_id: revision.id, render_task_id: state.renderTaskId, approval_id: approval.id, profile: "vertical" }) }, true);
       return toExport(created);
     },

@@ -676,13 +676,14 @@ dd {
 }
 
 .status.failed,
-.status.cancelled {
+.status.cancelled,
+.status.expired {
   color: #8b302a;
   background: var(--danger-soft);
 }
 
 .status.queued,
-.status.running,
+.status.in_progress,
 .status.uploading {
   color: #73530b;
   background: #fff6d8;
@@ -1144,6 +1145,41 @@ textarea {
   margin-top: 22px;
 }
 
+.approval-state {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 18px 0;
+  padding: 12px 14px;
+  color: #73530b;
+  background: #fff6d8;
+  border-left: 3px solid #b98517;
+}
+
+.approval-state span {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.approval-state.approved {
+  color: var(--green-dark);
+  background: var(--green-soft);
+  border-left-color: var(--green);
+}
+
+.approval-state.rejected,
+.approval-state.revoked {
+  color: #7c2924;
+  background: var(--danger-soft);
+  border-left-color: var(--danger);
+}
+
+.review-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
 .export-table-wrap {
   width: 100%;
   max-width: 100%;
@@ -1193,6 +1229,14 @@ textarea {
 
 .file-cell > svg {
   color: var(--coral);
+}
+
+.export-error {
+  display: block;
+  max-width: 220px;
+  margin-top: 5px;
+  color: var(--danger);
+  font-size: 12px;
 }
 
 .empty-block,
@@ -1535,6 +1579,10 @@ textarea {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .review-actions {
+    grid-template-columns: 1fr;
+  }
+
   .video-frame {
     width: min(100%, 330px);
     max-height: none;
@@ -1578,7 +1626,8 @@ textarea {
   .candidate-card.selected,
   .check.done,
   .checkbox-mark,
-  .radio-mark {
+  .radio-mark,
+  .approval-state {
     border: 2px solid currentColor;
   }
 }

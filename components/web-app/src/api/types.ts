@@ -1,5 +1,7 @@
 export type LoadState = "loading" | "ready" | "empty" | "error" | "unauthorized";
 export type TaskState = "queued" | "in_progress" | "succeeded" | "failed" | "cancelled" | "expired";
+export type ApprovalDecision = "approved" | "rejected";
+export type ApprovalState = "approved" | "rejected" | "revoked";
 
 export interface Project {
   id: string;
@@ -64,11 +66,23 @@ export interface RenderJob {
 
 export interface ExportRecord {
   id: string;
+  revisionId?: string;
+  renderTaskId?: string;
+  approvalId?: string;
   name: string;
   profile: string;
   state: TaskState;
   createdAt: string;
   sizeLabel?: string;
+  errorMessage?: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  revisionId: string;
+  renderTaskId: string;
+  state: ApprovalState;
+  decidedAt?: string;
 }
 
 export interface WorkspaceData {
@@ -79,6 +93,7 @@ export interface WorkspaceData {
   selectedCandidateId: string | null;
   render: RenderJob | null;
   preview: PreviewMedia | null;
+  approval: ApprovalRecord | null;
   exports: ExportRecord[];
   hasActiveTasks: boolean;
 }
@@ -101,6 +116,7 @@ export interface ControlPlaneApi {
   startGeneration?(): Promise<RenderJob>;
   startRender(candidateId: string): Promise<RenderJob>;
   retryRender(): Promise<RenderJob>;
+  recordApproval(decision: ApprovalDecision): Promise<ApprovalRecord>;
   createExport(): Promise<ExportRecord>;
   downloadExport(exportId: string): Promise<void>;
 }

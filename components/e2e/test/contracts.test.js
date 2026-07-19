@@ -10,7 +10,7 @@ import { assertSafeEvidence, failureScenario, report, scenario } from "./evidenc
 const root = path.resolve(import.meta.dirname, "../../..");
 const contracts = path.join(root, "components/contracts");
 const schemaNames = ["generation", "error", "event", "provider", "task-state", "control-plane"];
-const fixtureNames = ["llm-request", "llm-response", "image-request", "image-response", "video-request", "video-response", "error-response", "provider-capabilities", "job-state-changed-event"];
+const fixtureNames = ["llm-request", "llm-response", "image-request", "image-response", "video-request", "video-response", "error-response", "provider-capabilities", "job-state-changed-event", "approval-rejected"];
 
 async function readJson(file) { return JSON.parse(await readFile(file, "utf8")); }
 const sorted = (values) => [...values].sort();
@@ -29,6 +29,17 @@ test("v1 fixtures validate against their normalized schemas and contain only syn
   const event = schemas.find((schema) => schema.$id.endsWith("event.schema.json"));
   const controlPlane = schemas.find((schema) => schema.$id.endsWith("control-plane.schema.json"));
   assert.doesNotThrow(() => ajv.compile({ $ref: `${controlPlane.$id}#/$defs/Task` }));
+  const approvalValidator = ajv.compile({ $ref: `${controlPlane.$id}#/$defs/Approval` });
+  const approvalBase = {
+    id: "approval-synthetic", workspace_id: "workspace-synthetic", revision_id: "revision-synthetic",
+    render_task_id: "task-synthetic", created_at: "2026-07-19T00:00:00.000Z"
+  };
+  for (const state of ["approved", "rejected", "revoked"]) {
+    const approval = { ...approvalBase, state };
+    if (state !== "revoked") approval.decided_by_subject_id = "subject-synthetic";
+    assert.equal(approvalValidator(approval), true);
+  }
+  assert.equal(approvalValidator({ ...approvalBase, state: "approved", decided_by_subject_id: null }), false, "legacy approval must omit null decision subject");
   const validators = {
     "llm-request": ajv.compile({ $ref: `${generation.$id}#/$defs/LlmGenerationRequest` }),
     "image-request": ajv.compile({ $ref: `${generation.$id}#/$defs/ImageGenerationRequest` }),
@@ -38,7 +49,8 @@ test("v1 fixtures validate against their normalized schemas and contain only syn
     "video-response": ajv.compile({ $ref: `${generation.$id}#/$defs/GenerationJob` }),
     "error-response": ajv.compile({ $ref: `${error.$id}#/$defs/ErrorResponse` }),
     "provider-capabilities": ajv.compile({ $ref: `${provider.$id}#/$defs/ProviderCapabilityDeclaration` }),
-    "job-state-changed-event": ajv.compile({ $ref: `${event.$id}#/$defs/EventEnvelope` })
+    "job-state-changed-event": ajv.compile({ $ref: `${event.$id}#/$defs/EventEnvelope` }),
+    "approval-rejected": approvalValidator
   };
   for (const name of fixtureNames) {
     const fixture = await readJson(path.join(contracts, "fixtures/v1", `${name}.json`));
@@ -200,9 +212,14 @@ test("Control Plane OpenAPI fixes authentication, authorization, hiding, and ide
     assert.ok(conflict?.["x-error-codes"]?.includes("IDEMPOTENCY_CONFLICT"), `${operationId} 409 must declare IDEMPOTENCY_CONFLICT`);
   }
 
-  assert.equal(byId.getExportDownload.responses?.["409"], undefined, "dependency outage must not use 409");
+  const downloadConflict = resolveResponse(document, byId.getExportDownload.responses?.["409"]);
+  assert.deepEqual(downloadConflict["x-error-codes"], ["APPROVAL_REQUIRED"]);
   const unavailable = resolveResponse(document, byId.getExportDownload.responses?.["503"]);
   assert.deepEqual(unavailable["x-error-codes"], ["DEPENDENCY_UNAVAILABLE"]);
+  assert.deepEqual(resolveResponse(document, byId.createTask.responses?.["409"])["x-error-codes"], ["IDEMPOTENCY_CONFLICT", "STALE_REVISION"]);
+  assert.deepEqual(resolveResponse(document, byId.retryTask.responses?.["409"])["x-error-codes"], ["IDEMPOTENCY_CONFLICT", "INVALID_STATE_TRANSITION", "STALE_REVISION"]);
+  assert.deepEqual(resolveResponse(document, byId.recordApproval.responses?.["409"])["x-error-codes"], ["IDEMPOTENCY_CONFLICT", "STALE_REVISION", "INVALID_STATE_TRANSITION"]);
+  assert.deepEqual(byId.recordApproval["x-authorized-subject-types"], ["user"]);
 
   for (const { operation } of operations) {
     for (const [status, response] of Object.entries(operation.responses ?? {})) {

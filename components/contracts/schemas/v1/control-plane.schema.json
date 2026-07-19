@@ -57,7 +57,7 @@
     },
     "Approval": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "state", "created_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "state": { "type": "string", "enum": ["approved", "revoked"] }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "state": { "type": "string", "enum": ["approved", "rejected", "revoked"] }, "decided_by_subject_id": { "$ref": "#/$defs/Id" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
     },
     "Export": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "approval_id", "state", "created_at"],

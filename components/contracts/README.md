@@ -23,6 +23,22 @@ Primary owner: `api-platform-engineer`.
 
 ## Web runtime projection (v1 additive)
 
+### Revision approval gate (NXT-011)
+
+Approval decisions are human-only (`recordApproval` publishes
+`x-authorized-subject-types: [user]`) and carry the opaque
+`decided_by_subject_id` when available. The request `decision` defaults to
+`approved` for existing clients and also accepts `rejected`; consumers must
+handle the published `rejected` and `revoked` states without treating either
+as approval. A missing decision for a current succeeded render is the
+server-derived pending-review state. Older clients that only understand
+`approved`/`revoked` must fail closed when receiving `rejected`.
+
+Creating a new revision expires old render/export records and revokes old
+approval decisions. Export creation and download require the current revision,
+the exact succeeded render, an approved decision, and an approver who remains a
+workspace owner or admin.
+
 The workspace contract exposes the read/write operations needed to reload a
 browser session without reconstructing state from task internals:
 

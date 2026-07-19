@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
 import { createHttpService } from "../src/http.js";
-import { IdempotencyConflictError, ResourceNotFoundError, UnauthorizedError } from "../src/index.js";
+import { ApprovalRequiredError, IdempotencyConflictError, ResourceNotFoundError, StaleRevisionError, UnauthorizedError } from "../src/index.js";
 import { PostgresControlPlane } from "../src/postgres.js";
 
 const { Pool } = pg;
@@ -45,7 +45,8 @@ test("migrations serialize startup and upgrade legacy task state", async () => {
       "001_control_plane.sql",
       "002_contract_reconciliation.sql",
       "003_control_persistence.sql",
-      "004_web_runtime_contract.sql"
+      "004_web_runtime_contract.sql",
+      "005_revision_approval_gate.sql"
     ]);
     await Promise.all([left.close(), right.close()]);
 
@@ -73,11 +74,13 @@ test("empty migration rollback scripts execute conditionally", async () => {
   await withDatabase(async (url) => {
     const adapter = new PostgresControlPlane({ connection: url });
     await adapter.start();
+    const down005 = await readFile(resolve(migrationsPath, "005_revision_approval_gate.down.sql"), "utf8");
     const down004 = await readFile(resolve(migrationsPath, "004_web_runtime_contract.down.sql"), "utf8");
     const down003 = await readFile(resolve(migrationsPath, "003_control_persistence.down.sql"), "utf8");
     const down002 = await readFile(resolve(migrationsPath, "002_contract_reconciliation.down.sql"), "utf8");
     const rollbackClient = await adapter.pool.connect();
     try {
+      await rollbackClient.query(down005);
       await rollbackClient.query(down004);
       const rolledBack004 = await rollbackClient.query(`
         SELECT EXISTS (
@@ -98,12 +101,22 @@ test("empty migration rollback scripts execute conditionally", async () => {
     const downgraded = await adapter.pool.query(`
       SELECT to_regclass('public.revisions') AS revisions,
              EXISTS (
+               SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'public' AND table_name = 'approvals' AND column_name = 'decided_by_subject_id'
+             ) AS approval_subject,
+             EXISTS (
                SELECT 1 FROM control_plane_schema_migrations
                WHERE name = '003_control_persistence.sql'
-             ) AS ledger_entry
+             ) AS ledger_entry,
+             EXISTS (
+               SELECT 1 FROM control_plane_schema_migrations
+               WHERE name = '005_revision_approval_gate.sql'
+             ) AS approval_ledger_entry
     `);
     assert.equal(downgraded.rows[0].revisions, null);
+    assert.equal(downgraded.rows[0].approval_subject, false);
     assert.equal(downgraded.rows[0].ledger_entry, false);
+    assert.equal(downgraded.rows[0].approval_ledger_entry, false);
     await adapter.close();
 
     const restarted = new PostgresControlPlane({ connection: url });
@@ -111,15 +124,26 @@ test("empty migration rollback scripts execute conditionally", async () => {
     const reapplied = await restarted.pool.query(`
       SELECT to_regclass('public.revisions') AS revisions,
              EXISTS (
+               SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'public' AND table_name = 'approvals' AND column_name = 'decided_by_subject_id'
+             ) AS approval_subject,
+             EXISTS (
                SELECT 1 FROM control_plane_schema_migrations
                WHERE name = '003_control_persistence.sql'
-             ) AS ledger_entry
+             ) AS ledger_entry,
+             EXISTS (
+               SELECT 1 FROM control_plane_schema_migrations
+               WHERE name = '005_revision_approval_gate.sql'
+             ) AS approval_ledger_entry
     `);
     assert.equal(reapplied.rows[0].revisions, "revisions");
+    assert.equal(reapplied.rows[0].approval_subject, true);
     assert.equal(reapplied.rows[0].ledger_entry, true);
+    assert.equal(reapplied.rows[0].approval_ledger_entry, true);
 
     const client = await restarted.pool.connect();
     try {
+      await client.query(down005);
       await client.query(down004);
       await client.query(down003);
       await client.query(down002);
@@ -264,12 +288,14 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
     assert.equal(retriedDeadline.attempt, 2);
     assert.equal(retriedDeadline.retryCount, 1);
 
-    const approval = await first.recordApproval(owner, {
+    const [approval, approvalReplay] = await Promise.all([0, 1].map(() => first.recordApproval(owner, {
       workspaceId: workspace.id,
       revisionId: revision.id,
       renderTaskId: render.id,
       idempotencyKey: "approval-key-0001"
-    });
+    })));
+    assert.equal(approvalReplay.id, approval.id);
+    assert.equal(approval.decidedBySubjectId, owner.userId);
     const exported = await first.createExport(owner, {
       workspaceId: workspace.id,
       revisionId: revision.id,
@@ -404,6 +430,43 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
     assert.equal((await durableAssets.json()).items[0].media.preview_url.startsWith("https://objects.auto-cut.invalid/"), true);
     const download = await second.getExportDownload(owner, workspace.id, exported.id);
     assert.equal(download.downloadUrl, "https://objects.invalid/synthetic-export");
+    const nextRevision = await second.createRevision(owner, {
+      workspaceId: workspace.id,
+      projectId: primaryProject.id,
+      expectedVersion: 2,
+      manifest: { selected_candidate_id: "synthetic-next" },
+      idempotencyKey: "revision-key-0002"
+    });
+    assert.equal(nextRevision.version, 2);
+    assert.equal((await second.getTask(owner, render.id)).status, "expired");
+    assert.equal((await second.getApproval(owner, workspace.id, approval.id)).state, "revoked");
+    assert.equal((await second.getExport(owner, workspace.id, exported.id)).state, "expired");
+    await assert.rejects(() => second.getExportDownload(owner, workspace.id, exported.id), ApprovalRequiredError);
+    await assert.rejects(() => second.recordApproval(owner, {
+      workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+      idempotencyKey: "approval-key-0001"
+    }), StaleRevisionError);
+    await assert.rejects(() => second.createExport(owner, {
+      workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+      approvalId: approval.id, idempotencyKey: "export-key-0001"
+    }), ApprovalRequiredError);
+    await assert.rejects(() => second.createTask(owner, {
+      workspaceId: workspace.id, revisionId: revision.id, type: "render", idempotencyKey: "stale-render-after-revision"
+    }), StaleRevisionError);
+    const gateAudit = await second.pool.query(`
+      SELECT action, count(*)::integer AS count FROM audit_records
+      WHERE workspace_id = $1
+        AND (
+          (action = 'task.expired' AND entity_id = $2)
+          OR action IN ('approval.revoked', 'export.expired')
+        )
+      GROUP BY action
+    `, [workspace.id, render.id]);
+    assert.deepEqual(Object.fromEntries(gateAudit.rows.map((row) => [row.action, row.count])), {
+      "task.expired": 1,
+      "approval.revoked": 1,
+      "export.expired": 1
+    });
     assert.equal((await second.listAuditRecords(owner, workspace.id)).length > 0, true);
     assert.equal((await second.createProject(owner, {
       workspaceId: workspace.id, name: hostileName, idempotencyKey: "same-project-key"

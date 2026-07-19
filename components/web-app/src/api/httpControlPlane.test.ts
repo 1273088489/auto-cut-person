@@ -34,6 +34,54 @@ describe("createHttpControlPlane", () => {
     expect(data.hasActiveTasks).toBe(false);
   });
 
+  it("does not create a new revision for unchanged storyboard or candidate selection", async () => {
+    const calls: string[] = [];
+    const fetchImpl = workspaceFetch((url, init) => {
+      calls.push(`${init.method ?? "GET"} ${url}`);
+      return undefined;
+    });
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl });
+    const data = await api.loadWorkspace();
+    await api.saveStoryboard(data.scenes);
+    await api.selectCandidate("candidate-1");
+    expect(calls.filter((call) => call.includes("/revisions") && call.startsWith("POST"))).toHaveLength(0);
+  });
+
+  it("keeps only exports that belong to the current project's revisions", async () => {
+    const fetchImpl = workspaceFetch((url) => {
+      if (url.endsWith("/exports")) return json({ items: [
+        { id: "export-current", revision_id: revision.id, render_task_id: renderTask.id, approval_id: "approval-1", state: "succeeded", created_at: project.created_at },
+        { id: "export-foreign", revision_id: "revision-other-project", render_task_id: "task-other", approval_id: "approval-other", state: "succeeded", created_at: project.created_at }
+      ] });
+      return undefined;
+    });
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl });
+    const data = await api.loadWorkspace();
+    expect(data.exports.map((record) => record.id)).toEqual(["export-current"]);
+    expect(data.exports[0]).toMatchObject({ revisionId: revision.id, renderTaskId: renderTask.id, approvalId: "approval-1" });
+  });
+
+  it("advances If-Match from the server project version across consecutive revisions", async () => {
+    const headers: string[] = [];
+    let nextRevisionVersion = 2;
+    const versionedProject = { ...project, version: 2 };
+    const fetchImpl = workspaceFetch((url, init) => {
+      if (url.endsWith("/projects") && !init.method) return json({ items: [versionedProject] });
+      if (url.endsWith("/revisions") && !init.method) return json({ items: [{ ...revision, version: 1 }] });
+      if (url.endsWith("/revisions") && init.method === "POST") {
+        headers.push(new Headers(init.headers).get("If-Match") ?? "");
+        const created = { ...revision, id: `revision-${nextRevisionVersion + 1}`, version: nextRevisionVersion++, projection: { scenes: [], candidates: revision.projection?.candidates ?? [], selected_candidate_id: "candidate-1", render_task_id: null } };
+        return json(created, 201);
+      }
+      return undefined;
+    });
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl });
+    await api.loadWorkspace();
+    await api.saveStoryboard([{ id: "scene-1", purpose: "视觉钩子", duration: "0-3 秒", visual: "第一版", narration: "口播" }]);
+    await api.saveStoryboard([{ id: "scene-1", purpose: "视觉钩子", duration: "0-3 秒", visual: "第二版", narration: "口播" }]);
+    expect(headers).toEqual(['"2"', '"3"']);
+  });
+
   it("creates an upload intent, PUTs to the signed URL, then completes it", async () => {
     const calls: Array<{ url: string; method: string; headers: Headers }> = [];
     const fetchImpl = workspaceFetch((url, init) => {
@@ -53,20 +101,38 @@ describe("createHttpControlPlane", () => {
     expect(calls.find((call) => call.url.endsWith("/assets") && call.method === "POST")?.headers.get("Authorization")).toBe("Bearer synthetic-token");
   });
 
-  it("records approval, creates an export, and opens only the signed download URL", async () => {
+  it("submits an explicit approval decision and creates an export only from that server result", async () => {
     const opened: string[] = [];
     const fetchImpl = workspaceFetch((url, init) => {
-      if (url.endsWith("/approvals") && init.method === "POST") return json({ id: "approval-1", revision_id: revision.id, render_task_id: renderTask.id, state: "approved" }, 201);
+      if (url.endsWith("/approvals") && init.method === "POST") {
+        expect(JSON.parse(String(init.body))).toMatchObject({ revision_id: revision.id, render_task_id: renderTask.id, decision: "approved" });
+        return json({ id: "approval-1", revision_id: revision.id, render_task_id: renderTask.id, state: "approved" }, 201);
+      }
       if (url.endsWith("/exports") && init.method === "POST") return json({ id: "export-1", revision_id: revision.id, render_task_id: renderTask.id, approval_id: "approval-1", state: "succeeded", name: "demo.mp4", profile: "vertical", created_at: project.created_at }, 202);
       if (url.endsWith("/exports/export-1/download")) return json({ id: "export-1", revision_id: revision.id, render_task_id: renderTask.id, approval_id: "approval-1", state: "succeeded", download_url: "https://objects.invalid/download", created_at: project.created_at });
       return undefined;
     });
     const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl, openDownload: (url) => opened.push(url) });
     await api.loadWorkspace();
+    const approval = await api.recordApproval("approved");
+    expect(approval.state).toBe("approved");
     const record = await api.createExport();
     await api.downloadExport(record.id);
     expect(record.state).toBe("succeeded");
     expect(opened).toEqual(["https://objects.invalid/download"]);
+  });
+
+  it("does not create an approval from createExport when the server has no decision", async () => {
+    const calls: string[] = [];
+    const fetchImpl = workspaceFetch((url, init) => {
+      calls.push(`${init.method ?? "GET"} ${url}`);
+      if (url.endsWith("/approvals")) return json({ items: [] });
+      return undefined;
+    });
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl });
+    await api.loadWorkspace();
+    await expect(api.createExport()).rejects.toThrow("尚未获得服务端批准");
+    expect(calls.filter((call) => call === "POST https://control-plane.invalid/v1/workspaces/workspace-1/approvals")).toHaveLength(0);
   });
 
   it("classifies a 401 without exposing the bearer value", async () => {

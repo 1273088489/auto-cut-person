@@ -70,7 +70,79 @@ describe("merchant workflow", () => {
     await user.click(screen.getByRole("button", { name: "导出记录" }));
 
     expect(screen.getByRole("button", { name: /下载 巷口牛肉面_午市套餐_竖版/ })).toBeEnabled();
-    expect(screen.getByRole("button", { name: /下载 巷口牛肉面_午市套餐_方形/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /重新创建 巷口牛肉面_午市套餐_方形/ })).toBeDisabled();
+    expect(screen.getByText("导出失败")).toBeInTheDocument();
+  });
+
+  it("shows server approval state and does not treat local checks as approval", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    const api = {
+      ...base,
+      loadWorkspace: vi.fn().mockResolvedValue({
+        ...initial,
+        approval: null,
+        preview: {
+          previewUrl: "https://objects.invalid/preview.mp4",
+          expiresAt: "2026-07-19T21:00:00.000Z",
+          contentType: "video/mp4",
+          dimensions: { width: 1080, height: 1920 },
+          durationMs: 18_000,
+          captions: []
+        }
+      }),
+      recordApproval: vi.fn().mockResolvedValue({
+        id: "approval-2",
+        revisionId: "revision-demo",
+        renderTaskId: "task-render-demo",
+        state: "rejected" as const
+      })
+    };
+
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "预览" }));
+    expect(screen.getByText("等待提交审核决定")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "拒绝此预览" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "拒绝此预览" }));
+    const rejected = await screen.findByText("服务端审核已拒绝");
+    expect(rejected).toBeInTheDocument();
+    expect(rejected.closest("[role='status']")).toHaveFocus();
+    expect(api.recordApproval).toHaveBeenCalledWith("rejected");
+  });
+
+  it("disables export when the latest approval can no longer be confirmed", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    const createExport = vi.fn(base.createExport);
+    const api = {
+      ...base,
+      createExport,
+      loadWorkspace: vi.fn().mockResolvedValue({
+        ...initial,
+        preview: {
+          previewUrl: "https://objects.invalid/preview.mp4",
+          expiresAt: "2026-07-19T21:00:00.000Z",
+          contentType: "video/mp4",
+          dimensions: { width: 1080, height: 1920 },
+          durationMs: 18_000,
+          captions: []
+        }
+      })
+    };
+
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "导出记录" }));
+    expect(screen.getByRole("button", { name: "创建导出" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: /重新创建 巷口牛肉面_午市套餐_方形/ }));
+    expect(createExport).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("已重新加入导出队列")).toBeInTheDocument();
+    window.dispatchEvent(new Event("offline"));
+    expect(await screen.findByText("审核状态待刷新")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "创建导出" })).toBeDisabled();
   });
 
   it("reports offline state and clears it when connectivity returns", async () => {

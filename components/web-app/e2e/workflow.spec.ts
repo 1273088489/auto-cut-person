@@ -108,6 +108,7 @@ async function installSyntheticRuntime(page: Page) {
     if (path.endsWith("/projects")) body = { items: [project] };
     else if (path.endsWith("/assets")) body = { items: [previewAsset] };
     else if (path.endsWith("/tasks")) body = { items: [renderTask] };
+    else if (path.endsWith("/approvals")) body = { items: [{ id: "approval-ready", revision_id: "revision-3", render_task_id: renderTask.id, state: "approved" }] };
     else if (path.endsWith("/exports")) body = { items: [{ id: "export-ready", revision_id: "revision-3", render_task_id: renderTask.id, approval_id: "approval-ready", state: "succeeded", profile: "竖版 360 × 640", name: "巷口牛肉面_午市套餐_竖版.mp4", created_at: "2026-07-18T03:15:00.000Z" }] };
     else if (path.endsWith("/revisions")) body = { items: [{ id: "revision-3", project_id: project.id, version: 3, projection: { scenes, candidates, selected_candidate_id: "candidate-steady", render_task_id: renderTask.id } }] };
     else throw new Error(`Unhandled synthetic Control Plane request: ${request.method()} ${path}`);
