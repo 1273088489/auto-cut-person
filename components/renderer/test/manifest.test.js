@@ -29,6 +29,29 @@ test("manifest rejects provider fields and ambiguous timing", async () => {
   assert.throws(() => validateManifest(captions), /overlaps the previous caption/);
 });
 
+test("renderer does not attach a receipt before a usable v1 manifest identity exists", async () => {
+  const source = await readJson(fixtureFile);
+  for (const [field, value] of [["renderId", ""], ["renderId", "INVALID"], ["schemaVersion", "2.0"]]) {
+    const manifest = structuredClone(source);
+    manifest[field] = value;
+    let failure;
+    await assert.rejects(render({ manifest, assets: new Map(), outputFile: "identity-invalid.mp4" }), (error) => {
+      failure = error;
+      return true;
+    });
+    assert.equal(failure.receipt, undefined, `${field}=${value} must not create an attempt receipt`);
+  }
+
+  const invalidBody = structuredClone(source);
+  invalidBody.output.width = 481;
+  let validationFailure;
+  await assert.rejects(render({ manifest: invalidBody, assets: new Map(), outputFile: "identity-valid.mp4" }), (error) => {
+    validationFailure = error;
+    return true;
+  });
+  assert.equal(validationFailure.receipt.error.stage, "manifest_validation");
+});
+
 test("asset catalog accepts only persisted files inside its controlled local root", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "renderer-assets-"));
   const assetsDir = path.join(root, "assets");

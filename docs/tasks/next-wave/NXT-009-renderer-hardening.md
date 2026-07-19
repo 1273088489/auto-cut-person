@@ -86,3 +86,38 @@
 - `next_owner`:
   - 当前先等待用户审阅；认可后才按 `docs/tasks/next-wave/RUNBOOK.md` 提交、同步最新 `main`、重跑门禁并合并。
   - NXT-012 stack/recovery owner 负责实际容器 build/read-only health、完整镜像 SBOM 和 Compose 集成；Worker/Control Plane owner 只消费已提交的 Renderer receipt，不得让 Renderer 直接推进共享任务状态。
+
+### 2026-07-19 复核与修正记录
+
+- `gate_check`:
+  - 工作目录确认为 `/home/angel/projects/auto-cut2.0-next-worktrees/renderer-hardening`，分支确认为 `nxt/009-renderer-hardening`，开始时 `git status --short --branch` 无意外修改。
+  - `main@a177e0b` 包含 NXT-001 合同统一提交 `220b982` 和合并提交 `c94bf48`；NXT-001 Gate 已满足。
+  - 当前分支起点已包含 NXT-009 原实现 `704e6e3`、入口 deadline 稳定化 `539b590` 及其合并历史，因此本次按现行验收复核并仅修正发现的 Renderer-local 缺陷。
+- `agent_invocations`:
+  - 主责 `video-streaming-engineer`：读取 `/home/angel/.codex/agents/video-streaming-engineer.toml` 和任务前置材料，作为唯一实现 owner 复核 manifest identity 与 receipt 边界并确认最小修复准入条件。
+  - 辅助 `backend-architect`：读取 `/home/angel/.codex/agents/backend-architect.toml`，只读复核 worker/container/cancel/receipt 与 Control Plane 边界；本地合成复现无效 manifest identity 被错误附加 receipt，未修改共享状态或合同。
+  - 辅助 `test-automation-engineer`：读取 `/home/angel/.codex/agents/test-automation-engineer.toml`，只读复核大文件、损坏输入、取消、超时、quota、并发、清理、发布顺序、三画幅确定性和供应链证据。
+  - 未涉及 Web，故无需读取 Web 平台指南；未调用真实 Provider/API，未读取或使用真实密钥、真实用户媒体或生产数据。
+- `scope_completed`:
+  - `createAttempt` 现在只在 `schemaVersion === "1.0"` 且 `renderId` 匹配 Manifest v1 的 `^[a-z0-9][a-z0-9_-]{2,63}$` 规则时建立 attempt identity。
+  - 错误 schema version、空或非法 `renderId` 的前置 manifest 合同错误不再携带 job receipt；合法 identity 建立后的其他 manifest validation 失败仍携带 `manifest_validation` failure receipt，与 Renderer README 和既有交接语义一致。
+  - 新增窄回归覆盖上述三类无效 identity，以及合法 identity/无效 manifest body 的 receipt 行为；未修改 Provider/API、Web、Control Plane、共享状态合同或 FFmpeg release。
+- `files_changed`:
+  - `components/renderer/src/renderer.js`
+  - `components/renderer/test/manifest.test.js`
+  - `docs/tasks/next-wave/NXT-009-renderer-hardening.md`（本记录）
+- `contracts_changed`:
+  - 无跨组件或 Manifest v1 schema 变更；仅让 Renderer-local attempt receipt 的创建严格遵守已发布的 identity scope。
+- `verification`:
+  - `components/renderer`: 初始 `npm test`，26/26 passed、0 failed、0 skipped；覆盖 256 MiB sparse 流式 hash、损坏输入完整解码、取消/超时/quota 清理、并发、发布回滚和 receipt 顺序。
+  - `components/renderer`: `npm run verify:toolchain` 通过；固定 release `n8.1.2-22-g94138f6973-20260717`、FFmpeg `8.1.2`、libavformat `62.12.102`、二进制 SHA-256、构建标志、滤镜和编码器均匹配。
+  - `components/renderer`: `npm run verify:supply-chain` 通过；SPDX/notice 可重现，GPL license 为 35147 bytes、SHA-256 `8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903`。
+  - `components/renderer`: `npm run verify:fixtures` 通过；9:16、1:1、16:9 分别输出 360x640、480x480、640x360，均为 4 秒、30 fps、H.264/yuv420p、AAC/48 kHz/stereo、-16.0 LUFS，完整解码和重复 deterministic hash 通过。
+  - `components/renderer`: `node scripts/container-healthcheck.js` 通过，报告固定 release healthy；本次未执行实际 Docker image build/read-only runtime health。
+  - 修正后定向 `node --test --test-isolation=none test/manifest.test.js`，5/5 passed；全量 `npm test`，27/27 passed、0 failed、0 skipped。
+  - `git diff --check` 通过；最终修改范围仅 Renderer 组件和本任务记录。
+- `known_risks`:
+  - 实际 Docker image build、`Config.User=10001:10001` inspect 和 read-only root runtime health 仍需 Docker daemon 权限可用时执行；本次不重复或扩大到 NXT-012 的容器集成范围。
+  - `renderFromFiles` 的外层 deadline 与内层 worker deadline 在同一事件循环 tick 竞争时，理论上外层 TimeoutError 可能经 external signal 归类为 cancellation；现有入口 deadline 和 worker timeout 回归均通过，未观察到实际失败，后续若出现稳定复现应在 Renderer 范围内补定向回归。
+- `next_owner`:
+  - 当前等待用户审阅；未提交、未同步、未合并。用户明确认可后才按 `docs/tasks/next-wave/RUNBOOK.md` 执行 Git 流程。
