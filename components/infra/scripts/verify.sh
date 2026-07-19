@@ -12,6 +12,13 @@ for script in "$component_dir"/scripts/*.sh; do
   sh -n "$script"
 done
 
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s "$component_dir/egress-proxy" -p 'test*.py' -v
+for source in "$component_dir/egress-proxy/proxy.py" "$component_dir/egress-proxy/runtime_smoke.py"; do
+  python3 -c 'from pathlib import Path; compile(Path(__import__("sys").argv[1]).read_text(), __import__("sys").argv[1], "exec")' \
+    "$source"
+done
+
 if awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ && length($2) != 0 { found=1 } END { exit !found }' \
   "$component_dir/.env.example"; then
   printf '.env.example must not contain non-empty assignments.\n' >&2
@@ -35,12 +42,27 @@ fi
 docker compose --env-file "$env_file" -f "$compose_file" config --quiet
 docker compose --env-file "$env_file" -f "$compose_file" --profile gateway config --quiet
 docker compose --env-file "$env_file" -f "$compose_file" --profile application config --quiet
+docker compose --env-file "$env_file" -f "$compose_file" \
+  --profile gateway --profile application config --quiet
+
+rendered_compose=$(mktemp "${TMPDIR:-/tmp}/auto-cut-compose-policy.XXXXXX")
+cleanup_static() {
+  rm -f "$rendered_compose"
+}
+trap cleanup_static EXIT HUP INT TERM
+docker compose --env-file "$env_file" -f "$compose_file" \
+  --profile gateway --profile application config --format json > "$rendered_compose"
+python3 "$component_dir/scripts/check-compose.py" < "$rendered_compose"
+rm -f "$rendered_compose"
+trap - EXIT HUP INT TERM
 
 printf 'Static infrastructure verification passed.\n'
 
 if [ "$runtime" != "--runtime" ]; then
   exit 0
 fi
+
+PYTHONDONTWRITEBYTECODE=1 python3 "$component_dir/egress-proxy/runtime_smoke.py"
 
 verification_id="auto-cut-infra-verify-$$"
 verification_root=${TMPDIR:-/tmp}/$verification_id

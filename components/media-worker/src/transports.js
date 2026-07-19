@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { connect as tlsConnect } from "node:tls";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { spawn } from "node:child_process";
@@ -95,9 +96,13 @@ export class GatewayHttpTransport {
 }
 
 export class SafeHttpDownloader {
-  constructor({ resolver = dnsLookup, requestImpl = null, timeoutMs = 30_000, idleTimeoutMs = 10_000, maxRedirects = 3, maxBytes = 256 * 1024 * 1024, mediaValidator = validateMediaBytes } = {}) {
+  constructor({ resolver = dnsLookup, requestImpl = null, proxyUrl = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? null, httpRequestImpl = httpRequest, httpsRequestImpl = httpsRequest, tlsConnectImpl = tlsConnect, timeoutMs = 30_000, idleTimeoutMs = 10_000, maxRedirects = 3, maxBytes = 256 * 1024 * 1024, mediaValidator = validateMediaBytes } = {}) {
     this.resolver = resolver;
     this.requestImpl = requestImpl;
+    this.proxyUrl = proxyUrl == null || proxyUrl === "" ? null : validateProxyUrl(proxyUrl);
+    this.httpRequestImpl = httpRequestImpl;
+    this.httpsRequestImpl = httpsRequestImpl;
+    this.tlsConnectImpl = tlsConnectImpl;
     this.timeoutMs = boundedTimeout(timeoutMs);
     this.idleTimeoutMs = boundedTimeout(idleTimeoutMs);
     this.maxRedirects = maxRedirects;
@@ -141,6 +146,7 @@ export class SafeHttpDownloader {
   async #request(url, address, signal, maxBytes) {
     if (signal?.aborted) throw new WorkerError("PROVIDER_UNAVAILABLE", "Provider output download was interrupted", { retryable: true, details: { stage: "output_download" } });
     if (this.requestImpl) return this.requestImpl({ url, address, signal, maxBytes });
+    if (this.proxyUrl) return this.#requestThroughProxy(url, signal);
     const client = url.protocol === "https:" ? httpsRequest : httpRequest;
     return await new Promise((resolve, reject) => {
       const req = client(url, {
@@ -164,6 +170,90 @@ export class SafeHttpDownloader {
       req.once("close", () => { clearTimeout(timer); clearTimeout(idleTimer); signal?.removeEventListener("abort", abort); });
       signal?.addEventListener("abort", abort, { once: true });
       req.end();
+    });
+  }
+
+  async #requestThroughProxy(url, signal) {
+    return await new Promise((resolve, reject) => {
+      let request;
+      let tunnelSocket;
+      let tlsSocket;
+      let responseBody;
+      let settled = false;
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        request?.destroy();
+        tlsSocket?.destroy();
+        tunnelSocket?.destroy();
+        reject(error);
+      };
+      const timer = setTimeout(() => {
+        const error = Object.assign(new Error("download timeout"), { name: "TimeoutError" });
+        if (responseBody) responseBody.destroy(error);
+        else fail(error);
+      }, this.timeoutMs);
+      timer.unref?.();
+      const abort = () => {
+        const error = Object.assign(new Error("download aborted"), { name: "AbortError" });
+        if (responseBody) responseBody.destroy(error);
+        else fail(error);
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      const proxy = this.proxyUrl;
+      const targetPort = Number(url.port || 443);
+      const authority = `${url.hostname}:${targetPort}`;
+      const connectRequest = this.httpRequestImpl({
+        host: proxy.hostname,
+        port: Number(proxy.port || 80),
+        method: "CONNECT",
+        path: authority,
+        headers: { Host: authority }
+      });
+      request = connectRequest;
+      connectRequest.once("connect", (response, socket) => {
+        tunnelSocket = socket;
+        if (response.statusCode !== 200) {
+          response.resume?.();
+          fail(new Error("controlled egress proxy rejected CONNECT"));
+          return;
+        }
+        tlsSocket = this.tlsConnectImpl({ socket, servername: url.hostname });
+        tlsSocket.once("error", fail);
+        tlsSocket.once("secureConnect", () => {
+          request = this.httpsRequestImpl({
+            protocol: "https:",
+            hostname: url.hostname,
+            port: targetPort,
+            path: `${url.pathname}${url.search}`,
+            method: "GET",
+            headers: { Accept: "video/*,image/*,application/octet-stream" },
+            agent: false,
+            createConnection: () => tlsSocket
+          }, (response) => {
+            if (settled) return;
+            settled = true;
+            responseBody = response;
+            let idleTimer = setTimeout(() => responseBody.destroy(Object.assign(new Error("download idle timeout"), { name: "TimeoutError" })), this.idleTimeoutMs);
+            idleTimer.unref?.();
+            responseBody.on("data", () => {
+              clearTimeout(idleTimer);
+              idleTimer = setTimeout(() => responseBody.destroy(Object.assign(new Error("download idle timeout"), { name: "TimeoutError" })), this.idleTimeoutMs);
+              idleTimer.unref?.();
+            });
+            responseBody.once("close", () => {
+              clearTimeout(timer);
+              clearTimeout(idleTimer);
+              signal?.removeEventListener("abort", abort);
+            });
+            resolve(responseBody);
+          });
+          request.once("error", fail);
+          request.end();
+        });
+      });
+      connectRequest.once("error", fail);
+      connectRequest.end();
     });
   }
 }
@@ -220,6 +310,14 @@ function assertDownloadUrl(value) {
   let url; try { url = new URL(value); } catch { throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result URL is invalid"); }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (url.protocol !== "https:" || url.username || url.password || url.hash || !url.hostname || !isPublicAddress(host)) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result URL points to a non-public host");
+  return url;
+}
+function validateProxyUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { throw new TypeError("proxyUrl is invalid"); }
+  if (url.protocol !== "http:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash || !url.hostname) {
+    throw new TypeError("proxyUrl must be a credential-free HTTP origin");
+  }
   return url;
 }
 async function resolvePublicAddress(hostname, resolver) {

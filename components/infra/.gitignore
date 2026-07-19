@@ -4,3 +4,7 @@
 .runtime/
 backups/
 runtime-secrets/
+__pycache__/
+*.py[cod]
+docker/*.conf
+!docker/*.conf.example
