@@ -241,15 +241,18 @@ export class InMemoryJobStore {
 export class InMemoryWebhookInbox {
   constructor() {
     this.events = new Map();
+    this.nonces = new Set();
   }
 
   acceptAndEnqueue(event, queue) {
     if (this.events.has(event.eventId)) return { accepted: false, duplicate: true };
+    if (event.nonce && this.nonces.has(`${event.provider ?? "agnes"}:${event.nonce}`)) return { accepted: false, duplicate: true };
     // This synchronous adapter is one critical section. A durable adapter must
     // insert the inbox row and queue row in one database transaction.
     const enqueued = queue.enqueueUnique(`webhook:${event.eventId}`, event);
     if (!enqueued.created) return { accepted: false, duplicate: true };
     this.events.set(event.eventId, { state: "accepted", messageId: enqueued.message.id });
+    if (event.nonce) this.nonces.add(`${event.provider ?? "agnes"}:${event.nonce}`);
     return { accepted: true, duplicate: false, messageId: enqueued.message.id };
   }
 
@@ -444,7 +447,8 @@ export class InMemoryPrivateObjectStore {
       mime_type: contentType,
       byte_size: bytes.byteLength,
       sha256: digest,
-      access: "private"
+      access: "private",
+      ...(metadata && Object.keys(metadata).length > 0 ? { metadata: clone(metadata) } : {})
     };
     this.objects.set(objectKey, { body: bytes, contentType, metadata: clone(metadata), access: "private" });
     this.idempotency.set(scopedKey, stored);

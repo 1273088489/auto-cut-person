@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import { exponentialBackoff } from "./backoff.js";
 import {
   WorkerError,
@@ -8,6 +7,7 @@ import {
   providerReportedFailure
 } from "./errors.js";
 import { assertProvider } from "./provider.js";
+import { assertPublicProviderUrl } from "./transports.js";
 
 const ACTIVE = ["queued", "in_progress"];
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "expired"]);
@@ -58,6 +58,8 @@ export class MediaWorker {
     };
     this.output = {
       maxBytes: 256 * 1024 * 1024,
+      requireMediaValidation: true,
+      mediaValidator: null,
       ...output
     };
   }
@@ -242,7 +244,7 @@ export class MediaWorker {
     if (!job.providerReference) throw new WorkerError("JOB_NOT_CANCELLABLE", "Job has not been submitted");
     try {
       const result = await this.#withinDeadline(
-        () => this.provider.cancel(job.providerReference),
+        (signal) => this.provider.cancel(job.providerReference, { signal }),
         this.clock() + Math.min(this.poll.timeoutMs, 30_000),
         "cancel"
       );
@@ -434,7 +436,10 @@ export class MediaWorker {
           downloaded = await this.#withinDeadline(
             (signal) => this.downloader.download(result.temporaryUrl, {
               signal,
-              maxBytes: this.output.maxBytes
+              maxBytes: this.output.maxBytes,
+              contentType: result.mimeType,
+              requireMediaValidation: this.output.requireMediaValidation,
+              ...(this.output.mediaValidator ? { mediaValidator: this.output.mediaValidator } : {})
             }),
             deadline,
             "output_download",
@@ -451,8 +456,9 @@ export class MediaWorker {
               workspaceId: job.workspace_id,
               body: validated.body,
               contentType: validated.contentType,
-              metadata: result.metadata,
+              metadata: { ...(result.metadata ?? {}), ...(validated.probeMetadata ? { probe: validated.probeMetadata, validation: "ffprobe+decode" } : {}) },
               idempotencyKey,
+              jobId,
               signal
             }),
             deadline,
@@ -513,14 +519,18 @@ export class MediaWorker {
     if (remaining <= 0) throw this.#timeout(stage);
     let timer;
     const controller = new AbortController();
-    const abort = () => controller.abort(externalSignal?.reason);
+    let rejectExternal;
+    const abort = () => {
+      controller.abort(externalSignal?.reason);
+      rejectExternal?.(this.#aborted(stage));
+    };
     externalSignal?.addEventListener("abort", abort, { once: true });
     try {
       return await Promise.race([
         Promise.resolve().then(() => operation(controller.signal)),
         ...(externalSignal ? [new Promise((_, reject) => {
           if (externalSignal.aborted) reject(this.#aborted(stage));
-          else externalSignal.addEventListener("abort", () => reject(this.#aborted(stage)), { once: true });
+          else rejectExternal = reject;
         })] : []),
         new Promise((_, reject) => {
           timer = this.setTimer(() => {
@@ -680,6 +690,8 @@ function projectProviderEvent(value) {
       ? { provider: value.provider.trim() }
       : {}),
     eventId, externalJobId, videoId, state: value.state,
+    ...(typeof value.nonce === "string" && value.nonce.trim() !== "" ? { nonce: value.nonce.trim() } : {}),
+    ...(Number.isFinite(value.timestamp) ? { timestamp: value.timestamp } : {}),
     ...(value.state === "failed" ? { error: projectProviderFailure(value.error) } : {})
   };
 }
@@ -749,10 +761,10 @@ function validateDownloadedOutput(kind, result, downloaded, { maxBytes }) {
       providerType && downloadedType !== providerType) {
     throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider output media type does not match the download");
   }
-  return { body: bytes, contentType };
+  return { body: bytes, contentType, ...(downloaded?.probeMetadata ? { probeMetadata: downloaded.probeMetadata } : {}) };
 }
 
-function validatePersistedOutput(kind, stored, { maxBytes }) {
+function validatePersistedOutput(kind, stored, { maxBytes, requireMediaValidation = false }) {
   const contentType = normalizeMimeType(stored?.mime_type);
   if (typeof stored?.asset_id !== "string" || stored.asset_id.length === 0 ||
       typeof stored?.object_key !== "string" || stored.object_key.length === 0 ||
@@ -766,6 +778,9 @@ function validatePersistedOutput(kind, stored, { maxBytes }) {
   if (!contentType || (kind === "video" && !contentType.startsWith("video/")) ||
       (kind === "image" && !contentType.startsWith("image/"))) {
     throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Persisted provider output media type is invalid");
+  }
+  if (requireMediaValidation && (!stored.metadata?.probe || stored.metadata.validation !== "ffprobe+decode")) {
+    throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Persisted provider output lacks verified media metadata");
   }
 }
 
@@ -792,57 +807,10 @@ function validateRequest(request) {
 }
 
 export function assertSafeProviderUrl(value) {
-  let url;
   try {
-    url = new URL(value);
+    return assertPublicProviderUrl(value);
   } catch (error) {
+    if (error instanceof WorkerError) throw error;
     throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result URL is invalid", { cause: error });
   }
-  const host = url.hostname.toLowerCase().replace(/\.$/, "").replace(/^\[|\]$/g, "");
-  if (url.protocol !== "https:" || url.username || url.password || !host) {
-    throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result URL must be credential-free HTTPS");
-  }
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || isNonPublicIp(host)) {
-    throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result URL points to a non-public host");
-  }
-  return value;
-}
-
-function isNonPublicIp(host) {
-  const version = isIP(host);
-  if (version === 4) {
-    const value = ipv4ToInteger(host);
-    return [
-      ["0.0.0.0", 8],
-      ["10.0.0.0", 8],
-      ["100.64.0.0", 10],
-      ["127.0.0.0", 8],
-      ["169.254.0.0", 16],
-      ["172.16.0.0", 12],
-      ["192.0.0.0", 24],
-      ["192.0.2.0", 24],
-      ["192.168.0.0", 16],
-      ["198.18.0.0", 15],
-      ["198.51.100.0", 24],
-      ["203.0.113.0", 24],
-      ["224.0.0.0", 4]
-    ].some(([network, prefix]) => inIpv4Cidr(value, ipv4ToInteger(network), prefix));
-  }
-  if (version === 6) {
-    const normalized = host.toLowerCase();
-    return normalized === "::" || normalized === "::1" || normalized.startsWith("fc") ||
-      normalized.startsWith("fd") || normalized.startsWith("fe8") || normalized.startsWith("fe9") ||
-      normalized.startsWith("fea") || normalized.startsWith("feb") || normalized.startsWith("ff") ||
-      normalized.startsWith("2001:db8:") || normalized.startsWith("::ffff:");
-  }
-  return false;
-}
-
-function ipv4ToInteger(host) {
-  return host.split(".").reduce((value, octet) => ((value << 8) | Number(octet)) >>> 0, 0);
-}
-
-function inIpv4Cidr(value, network, prefix) {
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  return (value & mask) === (network & mask);
 }

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { exponentialBackoff } from "./backoff.js";
-import { sanitizeErrorContract } from "../../contracts/security/v1/sanitizer.mjs";
+import { sanitize, sanitizeErrorContract } from "../../contracts/security/v1/sanitizer.mjs";
 import { runWorkerMigrations } from "./migrations.js";
 
 const TRANSITIONS = Object.freeze({
@@ -303,6 +303,10 @@ export class DurableWorkerStore {
       }
       const output = changes.persistedOutput;
       if (receipt.rows[0].object_key !== output?.objectKey || receipt.rows[0].sha256 !== output?.sha256) {
+        await client.query("ROLLBACK");
+        return { updated: false, job: jobRow(current) };
+      }
+      if (current.kind === "video" && !hasVerifiedMediaMetadata(receipt.rows[0].metadata)) {
         await client.query("ROLLBACK");
         return { updated: false, job: jobRow(current) };
       }
@@ -634,9 +638,9 @@ export class DurableWorkerStore {
       `, [id, `webhook:${safeEvent.eventId}`, JSON.stringify({ kind: "provider.webhook", event: safeEvent }), this.maxAttempts]);
       message = queued.rows[0];
       await client.query(`
-        INSERT INTO worker_webhook_inbox(event_id, message_id, state)
-        VALUES ($1, $2, 'accepted')
-      `, [safeEvent.eventId, id]);
+        INSERT INTO worker_webhook_inbox(event_id, message_id, state, provider, nonce, received_at)
+        VALUES ($1, $2, 'accepted', $3, $4, to_timestamp($5))
+      `, [safeEvent.eventId, id, safeEvent.provider ?? null, safeEvent.nonce ?? null, safeEvent.timestamp ?? Date.now() / 1000]);
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
@@ -706,14 +710,14 @@ export class DurableWorkerStore {
     const result = await this.pool.query(`
       INSERT INTO worker_object_receipts(
         workspace_id, idempotency_key, job_id, asset_id, object_key,
-        sha256, mime_type, byte_size, access, verified
+        sha256, mime_type, byte_size, access, verified, metadata
       )
-      SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'private', true
+      SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'private', true, $9::jsonb
       FROM worker_jobs WHERE job_id = $3 AND workspace_id = $1
       ON CONFLICT (workspace_id, idempotency_key) DO NOTHING RETURNING *
     `, [
       workspaceId, idempotencyKey, jobId, receipt.asset_id, receipt.object_key,
-      receipt.sha256, receipt.mime_type, receipt.byte_size
+      receipt.sha256, receipt.mime_type, receipt.byte_size, JSON.stringify(receipt.metadata ?? {})
     ]);
     const row = result.rows[0] ?? (await this.pool.query(`
       SELECT * FROM worker_object_receipts WHERE workspace_id = $1 AND idempotency_key = $2
@@ -822,7 +826,7 @@ export class ReceiptBackedObjectStore {
     if (!stored) return null;
     return await this.receipts.recordReceipt({
       ...input,
-      jobId: jobIdFromReceiptKey(input.idempotencyKey),
+      jobId: input.jobId ?? jobIdFromReceiptKey(input.idempotencyKey),
       receipt: stored
     });
   }
@@ -832,7 +836,7 @@ export class ReceiptBackedObjectStore {
     return await this.receipts.recordReceipt({
       workspaceId: input.workspaceId,
       idempotencyKey: input.idempotencyKey,
-      jobId: jobIdFromReceiptKey(input.idempotencyKey),
+      jobId: input.jobId ?? jobIdFromReceiptKey(input.idempotencyKey),
       receipt: stored
     });
   }
@@ -893,14 +897,16 @@ function receiptRow(row) {
     sha256: row.sha256,
     mime_type: row.mime_type,
     byte_size: Number(row.byte_size),
-    access: row.access
+    access: row.access,
+    ...(row.metadata && Object.keys(row.metadata).length > 0 ? { metadata: row.metadata } : {})
   };
 }
 
 function sameReceipt(row, receipt) {
   return row.asset_id === receipt.asset_id && row.object_key === receipt.object_key &&
     row.sha256 === receipt.sha256 && row.mime_type === receipt.mime_type &&
-    Number(row.byte_size) === receipt.byte_size && row.access === "private";
+    Number(row.byte_size) === receipt.byte_size && row.access === "private" &&
+    stableFingerprint(row.metadata ?? {}) === stableFingerprint(receipt.metadata ?? {});
 }
 
 function validateReceipt(receipt) {
@@ -909,9 +915,26 @@ function validateReceipt(receipt) {
       receipt.object_key.includes("://") || /[?#]/.test(receipt.object_key) ||
       typeof receipt?.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(receipt.sha256) ||
       typeof receipt?.mime_type !== "string" || !/^[a-z]+\/[a-z0-9.+-]+$/i.test(receipt.mime_type) ||
-      !Number.isInteger(receipt?.byte_size) || receipt.byte_size <= 0 || receipt.access !== "private") {
+      !Number.isInteger(receipt?.byte_size) || receipt.byte_size <= 0 || receipt.access !== "private" ||
+      !isSafeReceiptMetadata(receipt.metadata)) {
     throw new TypeError("private object receipt is invalid");
   }
+}
+
+function isSafeReceiptMetadata(value) {
+  if (value === undefined) return true;
+  const safe = sanitize(value);
+  if (!safe || typeof safe !== "object" || Array.isArray(safe)) return false;
+  try { return JSON.stringify(safe).length <= 8192 && JSON.stringify(safe) === JSON.stringify(value); } catch { return false; }
+}
+
+function hasVerifiedMediaMetadata(value) {
+  const probe = value?.probe;
+  return value?.validation === "ffprobe+decode" && probe && typeof probe === "object" &&
+    Number.isInteger(probe.width) && probe.width > 0 &&
+    Number.isInteger(probe.height) && probe.height > 0 &&
+    typeof probe.codec === "string" && probe.codec.length > 0 && probe.codec.length <= 64 &&
+    typeof probe.format === "string" && probe.format.length > 0 && probe.format.length <= 64;
 }
 
 async function bestEffort(promise) {
@@ -1064,6 +1087,8 @@ function projectWebhookEvent(event) {
     externalJobId: event.externalJobId.trim(),
     videoId: event.videoId.trim(),
     state: event.state,
+    ...(typeof event.nonce === "string" && event.nonce.trim() !== "" ? { nonce: event.nonce.trim() } : {}),
+    ...(Number.isFinite(event.timestamp) ? { timestamp: event.timestamp } : {}),
     ...(event.state === "failed" ? {
       error: {
         message: typeof event.error?.message === "string"

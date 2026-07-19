@@ -17,7 +17,7 @@ const STATUS_MAP = Object.freeze({
 });
 
 export class AgnesVideoProvider extends Provider {
-  constructor({ transport, webhookSecret } = {}) {
+  constructor({ transport, webhookSecret, requireWebhookSecurity = true, clock = () => Date.now(), replayWindowMs = 300_000, nonceStore = new Set(), maxNonceEntries = 10_000 } = {}) {
     super();
     if (!transport) throw new TypeError("transport is required");
     if (typeof webhookSecret !== "string" || webhookSecret.length === 0) {
@@ -25,6 +25,11 @@ export class AgnesVideoProvider extends Provider {
     }
     this.transport = transport;
     this.webhookSecret = webhookSecret;
+    this.requireWebhookSecurity = requireWebhookSecurity;
+    this.clock = clock;
+    this.replayWindowMs = replayWindowMs;
+    this.nonceStore = nonceStore;
+    this.maxNonceEntries = maxNonceEntries;
   }
 
   async submit(request, { signal } = {}) {
@@ -39,17 +44,16 @@ export class AgnesVideoProvider extends Provider {
       duration: request.duration_seconds,
       aspect_ratio: request.aspect_ratio,
       inputs: request.inputs ?? [],
-      options: request.options ?? {},
-      signal
-    });
+      options: request.options ?? {}
+    }, { signal });
     const taskId = requiredString(dataField(response, "task_id"), "task_id");
     const videoId = requiredString(dataField(response, "video_id"), "video_id");
     return { externalJobId: taskId, taskId, videoId };
   }
 
-  async status(reference) {
+  async status(reference, { signal } = {}) {
     const videoId = requiredString(reference?.videoId, "video_id");
-    const response = await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`);
+    const response = await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`, { signal });
     const raw = normalizeStatus(firstDataField(response, ["status", "state"]));
     const state = STATUS_MAP[raw];
     if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider returned an unsupported video state");
@@ -57,9 +61,11 @@ export class AgnesVideoProvider extends Provider {
     return { state };
   }
 
-  async result(reference) {
+  async result(reference, { signal } = {}) {
     const videoId = requiredString(reference?.videoId, "video_id");
-    const response = await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`);
+    const response = typeof this.transport.result === "function"
+      ? await this.transport.result(videoId, { signal })
+      : await this.transport.poll(`/agnesapi?video_id=${encodeURIComponent(videoId)}`, { signal });
     const raw = normalizeStatus(firstDataField(response, ["status", "state"]));
     if (STATUS_MAP[raw] !== "completed") {
       throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result is not complete");
@@ -73,9 +79,9 @@ export class AgnesVideoProvider extends Provider {
     };
   }
 
-  async cancel(reference) {
+  async cancel(reference, { signal } = {}) {
     const taskId = requiredString(reference?.taskId, "task_id");
-    const response = await this.transport.cancel({ task_id: taskId });
+    const response = await this.transport.cancel({ task_id: taskId, video_id: requiredString(reference?.videoId, "video_id") }, { signal });
     const state = STATUS_MAP[normalizeStatus(dataField(response, "status"))];
     if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider returned an unsupported cancellation state");
     return { state };
@@ -83,6 +89,7 @@ export class AgnesVideoProvider extends Provider {
 
   async verifyWebhook(rawBody, headers = {}) {
     if (!Buffer.isBuffer(rawBody)) throw new WorkerError("INVALID_REQUEST", "Webhook raw body must be a Buffer");
+    if (rawBody.byteLength === 0 || rawBody.byteLength > 1024 * 1024) throw new WorkerError("INVALID_REQUEST", "Webhook body size is invalid");
     const signature = header(headers, "x-agnes-signature");
     if (typeof signature !== "string" || !signature.startsWith("sha256=")) {
       throw new WorkerError("AUTHENTICATION_FAILED", "Webhook signature is missing or invalid");
@@ -90,6 +97,15 @@ export class AgnesVideoProvider extends Provider {
     const expected = `sha256=${createHmac("sha256", this.webhookSecret).update(rawBody).digest("hex")}`;
     if (!constantTimeEqual(signature, expected)) {
       throw new WorkerError("AUTHENTICATION_FAILED", "Webhook signature is missing or invalid");
+    }
+    const timestamp = header(headers, "x-agnes-timestamp");
+    const nonce = header(headers, "x-agnes-nonce");
+    if (this.requireWebhookSecurity) {
+      const numericTimestamp = Number(timestamp);
+      if (!Number.isFinite(numericTimestamp) || Math.abs(this.clock() - numericTimestamp * 1000) > this.replayWindowMs ||
+          typeof nonce !== "string" || nonce.length < 8 || nonce.length > 256 || this.nonceStore.has(nonce)) {
+        throw new WorkerError("AUTHENTICATION_FAILED", "Webhook timestamp or nonce is invalid");
+      }
     }
     let payload;
     try {
@@ -100,14 +116,22 @@ export class AgnesVideoProvider extends Provider {
     const raw = normalizeStatus(firstDataField(payload, ["status", "state"]));
     const state = STATUS_MAP[raw];
     if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Webhook has an unsupported state");
-    return {
+    const event = {
       provider: "agnes",
       eventId: requiredString(dataField(payload, "event_id"), "event_id"),
+      ...(this.requireWebhookSecurity ? { nonce, timestamp: Number(timestamp) } : {}),
       externalJobId: requiredString(dataField(payload, "task_id"), "task_id"),
       videoId: requiredString(dataField(payload, "video_id"), "video_id"),
       state,
       ...(state === "failed" ? { error: normalizeProviderError(dataField(payload, "error")) } : {})
     };
+    if (this.requireWebhookSecurity) {
+      if (this.nonceStore.size >= this.maxNonceEntries) {
+        throw new WorkerError("PROVIDER_UNAVAILABLE", "Webhook replay cache capacity was reached", { retryable: true });
+      }
+      this.nonceStore.add(nonce);
+    }
+    return event;
   }
 }
 
@@ -116,7 +140,7 @@ function normalizeStatus(value) {
 }
 
 function requiredString(value, field) {
-  if (typeof value !== "string" || value.trim() === "") {
+  if (typeof value !== "string" || value.trim() === "" || value.length > 256) {
     throw new WorkerError("OUTPUT_VALIDATION_FAILED", `Provider response is missing ${field}`);
   }
   return value.trim();
