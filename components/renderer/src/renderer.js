@@ -641,7 +641,9 @@ function createJobContext(externalSignal, timeoutMs) {
 
 function createAttempt(manifest, attemptId, clock, startedAt) {
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return undefined;
-  if (typeof manifest.renderId !== "string" || typeof manifest.schemaVersion !== "string") return undefined;
+  if (manifest.schemaVersion !== "1.0" || typeof manifest.renderId !== "string" || !/^[a-z0-9][a-z0-9_-]{2,63}$/.test(manifest.renderId)) {
+    return undefined;
+  }
   try {
     return {
       id: attemptId ?? randomUUID(),
