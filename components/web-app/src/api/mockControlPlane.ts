@@ -63,10 +63,12 @@ const readyWorkspace = (): WorkspaceData => ({
     detail: "预览已准备好",
     updatedAt: "2026-07-18T03:12:00.000Z"
   },
+  preview: null,
   exports: [
     { id: "export-1", name: "巷口牛肉面_午市套餐_竖版.mp4", profile: "竖版 1080 × 1920", state: "succeeded", createdAt: "2026-07-17T08:26:00.000Z", sizeLabel: "28.4 MB" },
     { id: "export-2", name: "巷口牛肉面_午市套餐_方形.mp4", profile: "方形 1080 × 1080", state: "failed", createdAt: "2026-07-16T09:05:00.000Z" }
-  ]
+  ],
+  hasActiveTasks: false
 });
 
 export interface MockOptions {
@@ -89,12 +91,16 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
       if (options.initialState === "error" && loadAttempts === 1) throw new ControlPlaneApiError("工作台暂时未能加载", "request", true);
       return clone(data);
     },
+    async refreshWorkspace(signal) {
+      return this.loadWorkspace(signal);
+    },
     async createProject(input: ProjectInput) {
       await pause(delay);
       const project: Project = { id: `project-${Date.now()}`, ...input, createdAt: new Date().toISOString() };
       data.project = project;
       if (data.scenes.length === 0) data.scenes = clone(initialScenes);
       data.candidates = clone(candidates);
+      data.hasActiveTasks = false;
       return clone(project);
     },
     async uploadAssets(files: File[]) {
@@ -137,12 +143,14 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
         detail: "正在合成画面，可稍后返回查看",
         updatedAt: new Date().toISOString()
       };
+      data.hasActiveTasks = true;
       return clone(data.render);
     },
     async retryRender() {
       await pause(delay);
       if (!data.render || data.render.state !== "failed") throw new ControlPlaneApiError("当前任务无需重试", "request");
       data.render = { ...data.render, state: "queued", detail: "已重新加入队列", updatedAt: new Date().toISOString() };
+      data.hasActiveTasks = true;
       return clone(data.render);
     },
     async createExport() {
@@ -156,6 +164,7 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
         createdAt: new Date().toISOString()
       };
       data.exports = [record, ...data.exports];
+      data.hasActiveTasks = true;
       return clone(record);
     },
     async downloadExport(exportId) {

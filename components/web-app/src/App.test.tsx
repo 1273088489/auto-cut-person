@@ -1,10 +1,14 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { createMockControlPlane } from "./api/mockControlPlane";
 
 describe("merchant workflow", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("shows a visible loading state before the workspace is ready", async () => {
     render(<App api={createMockControlPlane({ delay: 20 })} />);
 
@@ -67,5 +71,44 @@ describe("merchant workflow", () => {
 
     expect(screen.getByRole("button", { name: /下载 巷口牛肉面_午市套餐_竖版/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: /下载 巷口牛肉面_午市套餐_方形/ })).toBeDisabled();
+  });
+
+  it("reports offline state and clears it when connectivity returns", async () => {
+    render(<App api={createMockControlPlane({ delay: 1 })} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+
+    window.dispatchEvent(new Event("offline"));
+    expect(await screen.findByText("离线，尚未同步")).toBeInTheDocument();
+
+    window.dispatchEvent(new Event("online"));
+    expect(await screen.findByText("已同步")).toBeInTheDocument();
+  });
+
+  it("polls active tasks and stops after the refreshed workspace is terminal", async () => {
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    vi.useFakeTimers();
+    const refreshWorkspace = vi.fn().mockResolvedValue({ ...initial, hasActiveTasks: false });
+    const api = {
+      ...base,
+      loadWorkspace: vi.fn().mockResolvedValue({ ...initial, hasActiveTasks: true }),
+      refreshWorkspace
+    };
+
+    render(<App api={api} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("heading", { name: /巷口牛肉面/ })).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(refreshWorkspace).toHaveBeenCalledTimes(1);
   });
 });

@@ -34,6 +34,7 @@ import type {
   ControlPlaneApi,
   ExportRecord,
   LoadState,
+  PreviewMedia,
   ProjectInput,
   RenderJob,
   StoryboardScene,
@@ -64,8 +65,12 @@ const emptyWorkspace: WorkspaceData = {
   candidates: [],
   selectedCandidateId: null,
   render: null,
-  exports: []
+  preview: null,
+  exports: [],
+  hasActiveTasks: false
 };
+
+type SyncState = "synced" | "saving" | "offline" | "error";
 
 function formatDate(value: string) {
   return new Intl.DateTimeFormat("zh-CN", {
@@ -220,13 +225,13 @@ function ProjectView({ data, onNavigate }: { data: WorkspaceData; onNavigate: (v
 
   return (
     <div className="view">
-      <SectionHeading eyebrow="当前项目" title={data.project!.name} description={`${data.project!.category} · 创建于 ${formatDate(data.project!.createdAt)}`} />
+      <SectionHeading eyebrow="当前项目" title={data.project!.name} description={`${data.project!.category ?? "商家项目"} · 创建于 ${formatDate(data.project!.createdAt)}`} />
       <div className="project-overview">
         <section className="project-brief" aria-labelledby="brief-title">
           <h2 id="brief-title">推广资料</h2>
           <dl>
-            <div><dt>主推信息</dt><dd>{data.project!.offer}</dd></div>
-            <div><dt>主要顾客</dt><dd>{data.project!.audience}</dd></div>
+            <div><dt>项目描述</dt><dd>{data.project!.description || data.project!.offer || "尚未填写项目描述"}</dd></div>
+            {data.project!.audience && <div><dt>主要顾客</dt><dd>{data.project!.audience}</dd></div>}
           </dl>
         </section>
         <section className="progress-summary" aria-labelledby="progress-title">
@@ -315,7 +320,7 @@ function AssetsView({ assets, onUpload }: { assets: Asset[]; onUpload: (files: F
   );
 }
 
-function StoryboardView({ scenes, onSave }: { scenes: StoryboardScene[]; onSave: (scenes: StoryboardScene[]) => Promise<void> }) {
+function StoryboardView({ scenes, onSave, onGenerate }: { scenes: StoryboardScene[]; onSave: (scenes: StoryboardScene[]) => Promise<void>; onGenerate?: () => Promise<void> }) {
   const [draft, setDraft] = useState(scenes);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -351,7 +356,7 @@ function StoryboardView({ scenes, onSave }: { scenes: StoryboardScene[]; onSave:
       <p className="live-message" role="status">{saved ? "脚本与分镜已保存" : ""}</p>
       {error && <p className="form-error" role="alert">{error}</p>}
       {draft.length === 0 ? (
-        <EmptyBlock icon={Clapperboard} title="还没有分镜" description="素材就绪后，这里会显示可审核的脚本与镜头安排。" />
+        <EmptyBlock icon={Clapperboard} title="还没有分镜" description="提交生成任务后，这里会显示可审核的脚本与镜头安排。" action={onGenerate && <button className="button primary" type="button" onClick={() => void onGenerate()}><Sparkles aria-hidden="true" />生成脚本与分镜</button>} />
       ) : (
         <ol className="scene-list">
           {draft.map((scene, index) => (
@@ -479,12 +484,12 @@ function RenderView({ render, selectedId, onStart, onRetry, onNavigate }: {
   );
 }
 
-function PreviewView({ render, onNavigate }: { render: RenderJob | null; onNavigate: (view: ViewId) => void }) {
+function PreviewView({ render, preview, onNavigate }: { render: RenderJob | null; preview: PreviewMedia | null; onNavigate: (view: ViewId) => void }) {
   const [checks, setChecks] = useState({ captions: true, brand: false, audio: false, cta: false });
-  const [playing, setPlaying] = useState(false);
+  const [mediaError, setMediaError] = useState("");
   const complete = Object.values(checks).every(Boolean);
 
-  if (render?.state !== "succeeded") {
+  if (render?.state !== "succeeded" || !preview) {
     return <div className="view"><SectionHeading eyebrow="预览" title="检查成片内容" description="预览准备好后，可从字幕、品牌、声音和行动信息四方面审核。" /><EmptyBlock icon={Play} title="预览尚未准备好" description="请等待渲染完成，或处理未完成的渲染任务。" action={<button className="button secondary" type="button" onClick={() => onNavigate("render")}>查看渲染<ArrowRight aria-hidden="true" /></button>} /></div>;
   }
 
@@ -494,13 +499,13 @@ function PreviewView({ render, onNavigate }: { render: RenderJob | null; onNavig
       <div className="preview-layout">
         <section className="video-stage" aria-label="竖版视频预览">
           <div className="video-frame">
-            <div className="video-brand">巷口牛肉面</div>
-            <div className="food-scene" aria-hidden="true"><span /><span /><span /></div>
-            <div className="video-offer">双人套餐<br /><strong>立减 12 元</strong></div>
-            <p className="video-caption">每日现切牛肉，慢熬汤底</p>
-            <button className="play-button" type="button" aria-label={playing ? "暂停预览" : "播放预览"} aria-pressed={playing} onClick={() => setPlaying((current) => !current)}>{playing ? <span aria-hidden="true">Ⅱ</span> : <Play fill="currentColor" aria-hidden="true" />}</button>
-            <span className="video-duration" aria-live="polite">{playing ? "正在播放演示预览" : "00:00 / 00:18"}</span>
+            <video className="preview-video" controls playsInline preload="metadata" aria-label="成片预览" onError={() => setMediaError("预览媒体暂时无法加载，请刷新签名地址后重试。")}>
+              <source src={preview.previewUrl} type={preview.contentType} />
+              {preview.captions.map((caption) => <track key={caption.url} kind={caption.kind === "descriptions" ? "descriptions" : caption.kind} src={caption.url} srcLang={caption.language} label={caption.label} default={caption.kind === "captions"} />)}
+              当前浏览器不支持视频预览。
+            </video>
           </div>
+          {mediaError && <p className="form-error" role="alert">{mediaError}</p>}
         </section>
         <section className="review-panel" aria-labelledby="review-title">
           <div className="review-head"><h2 id="review-title">预览检查</h2><span>{Object.values(checks).filter(Boolean).length}/4</span></div>
@@ -579,6 +584,7 @@ export function App({ api }: AppProps) {
   const [activeView, setActiveView] = useState<ViewId>("project");
   const [menuOpen, setMenuOpen] = useState(false);
   const [loadMessage, setLoadMessage] = useState("");
+  const [syncState, setSyncState] = useState<SyncState>("synced");
   const mainRef = useRef<HTMLElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -591,14 +597,17 @@ export function App({ api }: AppProps) {
       const workspace = await api.loadWorkspace(signal);
       setData(workspace);
       setLoadState(workspace.project ? "ready" : "empty");
+      setSyncState("synced");
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === "AbortError") return;
       if (reason instanceof ControlPlaneApiError && reason.kind === "unauthorized") {
         setLoadState("unauthorized");
         setLoadMessage(reason.message);
+        setSyncState("error");
       } else {
         setLoadState("error");
         setLoadMessage(reason instanceof Error ? reason.message : "工作台暂时未能加载");
+        setSyncState(navigator.onLine ? "error" : "offline");
       }
     }
   }, [api]);
@@ -608,6 +617,44 @@ export function App({ api }: AppProps) {
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  useEffect(() => {
+    const markOnline = () => setSyncState("synced");
+    const markOffline = () => setSyncState("offline");
+    window.addEventListener("online", markOnline);
+    window.addEventListener("offline", markOffline);
+    return () => {
+      window.removeEventListener("online", markOnline);
+      window.removeEventListener("offline", markOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (loadState !== "ready" || !data.hasActiveTasks) return;
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      if (!navigator.onLine) {
+        setSyncState("offline");
+        return;
+      }
+      void api.refreshWorkspace(controller.signal).then((workspace) => {
+        setData(workspace);
+        setSyncState("synced");
+      }).catch((reason) => {
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        if (reason instanceof ControlPlaneApiError && reason.kind === "unauthorized") {
+          setLoadState("unauthorized");
+          setLoadMessage(reason.message);
+        } else {
+          setSyncState(navigator.onLine ? "error" : "offline");
+        }
+      });
+    }, 2000);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [api, data.hasActiveTasks, loadState]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -635,11 +682,25 @@ export function App({ api }: AppProps) {
   }
 
   async function createProject(input: ProjectInput) {
-    const project = await api.createProject(input);
-    focusAfterNavigationRef.current = true;
-    setData((current) => ({ ...current, project }));
-    setLoadState("ready");
-    setActiveView("assets");
+    await mutate(async () => {
+      const project = await api.createProject(input);
+      focusAfterNavigationRef.current = true;
+      setData((current) => ({ ...current, project }));
+      setLoadState("ready");
+      setActiveView("assets");
+    });
+  }
+
+  async function mutate<T>(operation: () => Promise<T>) {
+    setSyncState("saving");
+    try {
+      const result = await operation();
+      setSyncState("synced");
+      return result;
+    } catch (reason) {
+      setSyncState(navigator.onLine ? "error" : "offline");
+      throw reason;
+    }
   }
 
   function openMenu() {
@@ -677,17 +738,17 @@ export function App({ api }: AppProps) {
         <header className="topbar">
           <button ref={menuButtonRef} className="icon-button menu-button" type="button" aria-label="打开导航" aria-expanded={menuOpen} onClick={openMenu}><Menu aria-hidden="true" /></button>
           <div className="mobile-title"><small>当前项目</small><strong>{data.project?.name}</strong></div>
-          <div className="autosave"><CheckCircle2 aria-hidden="true" />已保存</div>
+          <div className={`autosave ${syncState}`} role="status">{syncState === "saving" ? <LoaderCircle className="spin" aria-hidden="true" /> : syncState === "offline" ? <AlertCircle aria-hidden="true" /> : syncState === "error" ? <AlertCircle aria-hidden="true" /> : <CheckCircle2 aria-hidden="true" />}{syncState === "saving" ? "正在同步" : syncState === "offline" ? "离线，尚未同步" : syncState === "error" ? "同步失败" : "已同步"}</div>
           <button className="user-button" type="button" aria-label="账号菜单"><span className="avatar" aria-hidden="true">林</span><span>林店长</span></button>
         </header>
         <main id="main-content" className="content" tabIndex={-1} ref={mainRef} aria-label="当前工作步骤">
           {activeView === "project" && <ProjectView data={data} onNavigate={navigate} />}
-          {activeView === "assets" && <AssetsView assets={data.assets} onUpload={async (files) => { const assets = await api.uploadAssets(files); setData((current) => ({ ...current, assets: [...current.assets, ...assets] })); }} />}
-          {activeView === "storyboard" && <StoryboardView scenes={data.scenes} onSave={async (scenes) => { const saved = await api.saveStoryboard(scenes); setData((current) => ({ ...current, scenes: saved })); }} />}
-          {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={async (id) => { await api.selectCandidate(id); setData((current) => ({ ...current, selectedCandidateId: id })); }} onNavigate={navigate} />}
-          {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={async (id) => { const render = await api.startRender(id); setData((current) => ({ ...current, render })); }} onRetry={async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render })); }} onNavigate={navigate} />}
-          {activeView === "preview" && <PreviewView render={data.render} onNavigate={navigate} />}
-          {activeView === "exports" && <ExportsView exports={data.exports} canExport={data.render?.state === "succeeded"} onCreate={async () => { const record = await api.createExport(); setData((current) => ({ ...current, exports: [record, ...current.exports] })); }} onDownload={(id) => api.downloadExport(id)} />}
+          {activeView === "assets" && <AssetsView assets={data.assets} onUpload={(files) => mutate(async () => { const assets = await api.uploadAssets(files); setData((current) => ({ ...current, assets: [...current.assets, ...assets] })); })} />}
+          {activeView === "storyboard" && <StoryboardView scenes={data.scenes} onSave={(scenes) => mutate(async () => { const saved = await api.saveStoryboard(scenes); setData((current) => ({ ...current, scenes: saved })); })} onGenerate={api.startGeneration ? () => mutate(async () => { const render = await api.startGeneration!(); setData((current) => ({ ...current, render, hasActiveTasks: true })); }) : undefined} />}
+          {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData((current) => ({ ...current, selectedCandidateId: id })); })} onNavigate={navigate} />}
+          {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={(id) => mutate(async () => { const render = await api.startRender(id); setData((current) => ({ ...current, render, hasActiveTasks: true })); })} onRetry={() => mutate(async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render, hasActiveTasks: true })); })} onNavigate={navigate} />}
+          {activeView === "preview" && <PreviewView render={data.render} preview={data.preview} onNavigate={navigate} />}
+          {activeView === "exports" && <ExportsView exports={data.exports} canExport={data.render?.state === "succeeded" && Boolean(data.preview)} onCreate={() => mutate(async () => { const record = await api.createExport(); setData((current) => ({ ...current, exports: [record, ...current.exports], hasActiveTasks: true })); })} onDownload={(id) => mutate(() => api.downloadExport(id))} />}
         </main>
       </div>
     </div>
