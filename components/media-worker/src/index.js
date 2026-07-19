@@ -14,6 +14,7 @@ export { DurableWorkerStore, DurableWebhookInbox, ReceiptBackedObjectStore } fro
 export { RedisQueueSignals } from "./redis-signals.js";
 export { runWorkerMigrations } from "./migrations.js";
 export { DurableMediaRuntime, DurableQueueRuntime } from "./runtime.js";
+export { GatewayHttpTransport, SafeHttpDownloader, S3PrivateObjectStore, FfmpegMediaValidator, validateMediaBytes, isPublicAddress, assertPublicProviderUrl } from "./transports.js";
 export {
   ControlPlaneTaskLeasePort,
   ControlPlaneTaskRuntime,

@@ -531,6 +531,7 @@ function makeWorker({
     clock,
     idFactory,
     poll: { jitter: 0, ...poll },
+    output: { requireMediaValidation: false },
     ...(sleep ? { sleep } : {})
   });
   Object.assign(worker, { jobs, queue, webhookInbox, objectStore });

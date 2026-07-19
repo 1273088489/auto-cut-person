@@ -127,7 +127,11 @@ test("PostgreSQL facts survive adapter restart while Redis signals rebuild and s
       sha256: "a".repeat(64),
       mime_type: "video/mp4",
       byte_size: 128,
-      access: "private"
+      access: "private",
+      metadata: {
+        validation: "ffprobe+decode",
+        probe: { width: 64, height: 64, codec: "h264", format: "mov,mp4" }
+      }
     };
     await restarted.recordReceipt({
       workspaceId: request.workspace_id,
@@ -255,7 +259,7 @@ test("Provider handoff is idempotent and durable runtime resumes the job after s
   const objects = new InMemoryPrivateObjectStore({ idFactory: () => `${namespace}:asset` });
   const workerOptions = {
     provider,
-    downloader: { async download() { return { body: Buffer.from("synthetic-video"), contentType: "video/mp4" }; } },
+    downloader: { async download() { return { body: Buffer.from("synthetic-video"), contentType: "video/mp4", probeMetadata: { width: 64, height: 64, codec: "h264", format: "mov,mp4" } }; } },
     poll: {
       timeoutMs: 10_000,
       submissionLeaseMs: 30,
@@ -540,6 +544,7 @@ test("migration startup is serialized and rejects missing, changed, or partially
   const current = await store(() => `${namespace}:migration`);
   const base = await mkdtemp(join(tmpdir(), "worker-migrations-"));
   const source = await readFile(new URL("../migrations/001_worker_durability.sql", import.meta.url), "utf8");
+  const webhookSource = await readFile(new URL("../migrations/002_webhook_replay_constraints.sql", import.meta.url), "utf8");
   try {
     await Promise.all([runWorkerMigrations(current.pool), runWorkerMigrations(current.pool)]);
 
@@ -548,18 +553,20 @@ test("migration startup is serialized and rejects missing, changed, or partially
 
     const changed = await mkdtemp(join(base, "changed-"));
     await writeFile(join(changed, "001_worker_durability.sql"), `${source}\n-- changed checksum\n`);
+    await writeFile(join(changed, "002_webhook_replay_constraints.sql"), webhookSource);
     await assert.rejects(() => runWorkerMigrations(current.pool, { migrationsPath: changed }), /checksum mismatch/);
 
     const failing = await mkdtemp(join(base, "failing-"));
     await writeFile(join(failing, "001_worker_durability.sql"), source);
-    await writeFile(join(failing, "002_failure_probe.sql"), `
+    await writeFile(join(failing, "002_webhook_replay_constraints.sql"), webhookSource);
+    await writeFile(join(failing, "003_failure_probe.sql"), `
       CREATE TABLE worker_migration_rollback_probe(id INTEGER);
       SELECT definitely_missing_worker_function();
     `);
     await assert.rejects(() => runWorkerMigrations(current.pool, { migrationsPath: failing }));
     const rollback = await current.pool.query(`
       SELECT to_regclass('public.worker_migration_rollback_probe') AS probe,
-        EXISTS(SELECT 1 FROM worker_schema_migrations WHERE name = '002_failure_probe.sql') AS recorded
+        EXISTS(SELECT 1 FROM worker_schema_migrations WHERE name = '003_failure_probe.sql') AS recorded
     `);
     assert.deepEqual(rollback.rows[0], { probe: null, recorded: false });
   } finally {

@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test --test-isolation=none test/provider.test.js test/reliability.test.js test/runtime.test.js test/sanitizer.test.js",
+    "test": "node --test --test-isolation=none test/provider.test.js test/reliability.test.js test/runtime.test.js test/sanitizer.test.js test/transport.test.js",
     "test:integration": "node --test --test-isolation=none test/durable.integration.test.js",
     "check": "node --check src/*.js && node --check test/*.js"
   },

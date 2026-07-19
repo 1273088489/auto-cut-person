@@ -145,6 +145,38 @@ validate media signatures/metadata, and honor the supplied `AbortSignal` tied
 to the persisted job deadline. The reference worker rejects empty, oversized,
 or MIME-mismatched buffered fixture responses before private storage.
 
+## NXT-006 runtime input contract
+
+The production composition injects `GatewayHttpTransport` with the reviewed
+NXT-007 Worker endpoint origin and a purpose-specific Bearer token. Video submit
+is `POST /internal/v1/videos` with `Idempotency-Key`; status is
+`GET /internal/v1/videos/{video_id}`; output is
+`GET /internal/v1/videos/{video_id}/result`. The adapter rejects redirects and
+the transport never forwards the token to another origin. Cancellation uses
+`POST /internal/v1/videos/{video_id}/cancel`; this route is a required future
+Gateway extension and the Worker fails closed when it is unavailable.
+
+The production downloader is `SafeHttpDownloader` with `FfmpegMediaValidator`,
+`requireMediaValidation: true` (the `MediaWorker` default is fail-closed), a bounded total/idle deadline, and a resolver
+that rejects every private, reserved, metadata, documentation, multicast,
+loopback, link-local, or CGNAT address on every connection and redirect. The
+object-store port is an S3-compatible bucket-scoped adapter; writes are always
+`private` and are followed by a durable receipt transaction. A receipt does not
+make a result successful unless its media probe/decode metadata has been
+verified in the same persistence path.
+Object storage and PostgreSQL cannot commit atomically: the adapter therefore
+uses a deterministic object key and asset ID so a crash-before-receipt retry
+rewrites the same private object. An orphan object is never business success
+and is eligible for lifecycle cleanup; PostgreSQL remains the completion fact.
+Deterministic in-memory fixture tests may explicitly set
+`requireMediaValidation: false`; production composition must never do so.
+
+Webhook verification is over the original request bytes plus an independent
+timestamp window and nonce. Production uses the durable inbox unique indexes
+for `(provider, event_id)` and `(provider, nonce)`; the in-memory nonce set is
+only a deterministic unit-test adapter. No Provider payload, signed URL,
+credential, or synthetic canary is logged or returned in normalized errors.
+
 ## Verification
 
 ```bash

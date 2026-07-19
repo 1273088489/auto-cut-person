@@ -122,7 +122,8 @@ test("hostile webhook headers fail as authentication errors without escaping tra
 test("webhook signature is checked against the original bytes before JSON parsing", async () => {
   const secret = "synthetic-test-secret";
   const transport = new FixtureAgnesTransport({});
-  const provider = new AgnesVideoProvider({ transport, webhookSecret: secret });
+  const now = 1_750_000_000_000;
+  const provider = new AgnesVideoProvider({ transport, webhookSecret: secret, clock: () => now });
   const rawBody = Buffer.from(JSON.stringify({
     event_id: "event-fixture-001",
     task_id: "task-fixture-001",
@@ -130,11 +131,12 @@ test("webhook signature is checked against the original bytes before JSON parsin
     status: "completed"
   }));
   const signature = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
-  const event = await provider.verifyWebhook(rawBody, { "X-Agnes-Signature": signature });
+  const headers = { "X-Agnes-Signature": signature, "X-Agnes-Timestamp": String(now / 1000), "X-Agnes-Nonce": "nonce-fixture-001" };
+  const event = await provider.verifyWebhook(rawBody, headers);
   assert.equal(event.eventId, "event-fixture-001");
   assert.equal(event.state, "completed");
   await assert.rejects(
-    provider.verifyWebhook(Buffer.from(`${rawBody.toString()} `), { "x-agnes-signature": signature }),
+    provider.verifyWebhook(Buffer.from(`${rawBody.toString()} `), { ...headers, "X-Agnes-Nonce": "nonce-fixture-002" }),
     { code: "AUTHENTICATION_FAILED" }
   );
 });
