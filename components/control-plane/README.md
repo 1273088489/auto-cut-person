@@ -67,6 +67,18 @@ the connection string or database error.
 `CONTROL_PLANE_REPOSITORY=memory` is restricted to unit/local synthetic tests.
 It is not durable readiness and must not be used for an application deployment.
 
+The in-memory synthetic adapter implements the additive NXT-010 Web contract:
+asset upload intent/complete/abort and media projections, task get/retry and
+progress projections, plus workspace, approval, and export reload operations.
+Its upload, preview, caption, and download fixtures use deterministic HTTPS
+URLs under `.invalid`; they do not call an object store or accept credentials.
+
+Migration `004_web_runtime_contract.sql` and the PostgreSQL adapter persist the
+additive upload lifecycle, media projection inputs, task progress/stages and
+retry lineage, while approval/export reload operations use the existing durable
+tables. Signed upload, preview, caption and export URLs remain deterministic
+synthetic HTTPS URLs under `.invalid`; no object store or Provider is called.
+
 The PostgreSQL adapter stores workspace/project/revision/asset/task/approval,
 export, idempotency pointer, usage, and audit facts. Business writes, their
 audit entry, and the idempotency pointer commit in one transaction. Internal

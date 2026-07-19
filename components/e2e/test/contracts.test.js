@@ -72,6 +72,23 @@ test("OpenAPI stays normalized, resolves local refs, and exposes no provider cre
   assert.match(serialized, /Idempotency-Key/, context("Idempotency-Key declared", "missing"));
   assert.ok(documents[1].paths["/v1/principal"], context("control-plane principal path", "missing"));
   assert.ok(documents[1].paths["/readyz"], context("readiness path", "missing"));
+  for (const route of [
+    "/v1/workspaces/{workspaceId}",
+    "/v1/workspaces/{workspaceId}/assets/{assetId}",
+    "/v1/workspaces/{workspaceId}/assets/{assetId}/upload/complete",
+    "/v1/workspaces/{workspaceId}/assets/{assetId}/upload/abort",
+    "/v1/workspaces/{workspaceId}/tasks/{taskId}",
+    "/v1/workspaces/{workspaceId}/tasks/{taskId}/retry",
+    "/v1/workspaces/{workspaceId}/approvals",
+    "/v1/workspaces/{workspaceId}/approvals/{approvalId}",
+    "/v1/workspaces/{workspaceId}/exports",
+    "/v1/workspaces/{workspaceId}/exports/{exportId}",
+    "/v1/workspaces/{workspaceId}/exports/{exportId}/status"
+  ]) assert.ok(documents[1].paths[route], context(`workflow path ${route}`, "missing"));
+  const controlSchemas = await readJson(path.join(contracts, "schemas/v1/control-plane.schema.json"));
+  for (const schemaName of ["UploadIntent", "MediaPreview", "CaptionTrack", "TaskProgress", "TaskStage", "WorkflowProjection"]) {
+    assert.ok(controlSchemas.$defs[schemaName], context(`control-plane schema ${schemaName}`, "missing"));
+  }
 });
 
 test("error schema, registry, and sanitizer publish one exact code allowlist", async () => {
@@ -123,16 +140,28 @@ test("Control Plane OpenAPI fixes authentication, authorization, hiding, and ide
   }
 
   const expectedRoles = {
+    getWorkspace: ["owner", "admin", "member", "viewer"],
     listProjects: ["owner", "admin", "member", "viewer"],
     createProject: ["owner", "admin", "member"],
     listRevisions: ["owner", "admin", "member", "viewer"],
     createRevision: ["owner", "admin", "member"],
+    listAssets: ["owner", "admin", "member", "viewer"],
     createAsset: ["owner", "admin", "member"],
+    getAsset: ["owner", "admin", "member", "viewer"],
+    completeAssetUpload: ["owner", "admin", "member"],
+    abortAssetUpload: ["owner", "admin", "member"],
     listTasks: ["owner", "admin", "member", "viewer"],
     createTask: ["owner", "admin", "member"],
     cancelTask: ["owner", "admin"],
+    getTask: ["owner", "admin", "member", "viewer"],
+    retryTask: ["owner", "admin", "member"],
     recordApproval: ["owner", "admin"],
+    listApprovals: ["owner", "admin", "member", "viewer"],
+    getApproval: ["owner", "admin", "member", "viewer"],
+    listExports: ["owner", "admin", "member", "viewer"],
     createExport: ["owner", "admin", "member"],
+    getExport: ["owner", "admin", "member", "viewer"],
+    getExportStatus: ["owner", "admin", "member", "viewer"],
     getExportDownload: ["owner", "admin", "member", "viewer"]
   };
   const workspaceOperationIds = operations
@@ -163,7 +192,7 @@ test("Control Plane OpenAPI fixes authentication, authorization, hiding, and ide
   assert.match(document["x-contract-rules"].principal_source, /trusted authentication verifier validates the Bearer token and injects immutable subject and claims before the handler/);
   assert.deepEqual(document["x-contract-rules"].forbidden_principal_sources, ["request_body", "query", "x-actor-id", "x-user-id", "x-subject-id"]);
 
-  const idempotentOperations = ["createWorkspace", "createProject", "createRevision", "createAsset", "createTask", "recordApproval", "createExport"];
+  const idempotentOperations = ["createWorkspace", "createProject", "createRevision", "createAsset", "createTask", "recordApproval", "createExport", "completeAssetUpload", "abortAssetUpload", "retryTask"];
   for (const operationId of idempotentOperations) {
     const operation = byId[operationId];
     assert.ok(operation.parameters?.some((parameter) => parameter.$ref === "#/components/parameters/IdempotencyKey"), `${operationId} must require Idempotency-Key`);

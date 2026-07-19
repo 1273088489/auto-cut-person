@@ -25,15 +25,35 @@
     },
     "Revision": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "project_id", "version", "manifest", "created_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "version": { "$ref": "#/$defs/Version" }, "manifest": { "type": "object", "additionalProperties": true }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "version": { "$ref": "#/$defs/Version" }, "manifest": { "type": "object", "additionalProperties": true }, "projection": { "$ref": "#/$defs/WorkflowProjection" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "UploadIntent": {
+      "type": "object", "additionalProperties": false, "required": ["upload_id", "upload_url", "method", "headers", "expires_at"],
+      "properties": { "upload_id": { "$ref": "#/$defs/Id" }, "upload_url": { "type": "string", "format": "uri", "pattern": "^https://" }, "method": { "type": "string", "enum": ["PUT", "POST"] }, "headers": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 4096 } }, "expires_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "CaptionTrack": {
+      "type": "object", "additionalProperties": false, "required": ["url", "expires_at", "language", "kind", "label"],
+      "properties": { "url": { "type": "string", "format": "uri", "pattern": "^https://" }, "expires_at": { "$ref": "#/$defs/Timestamp" }, "language": { "type": "string", "minLength": 2, "maxLength": 35 }, "kind": { "type": "string", "enum": ["subtitles", "captions", "descriptions"] }, "label": { "type": "string", "minLength": 1, "maxLength": 100 } }
+    },
+    "MediaPreview": {
+      "type": "object", "additionalProperties": false, "required": ["preview_url", "expires_at", "content_type", "dimensions", "duration_ms", "captions"],
+      "properties": { "preview_url": { "type": "string", "format": "uri", "pattern": "^https://" }, "expires_at": { "$ref": "#/$defs/Timestamp" }, "content_type": { "type": "string", "minLength": 1, "maxLength": 255 }, "dimensions": { "type": "object", "additionalProperties": false, "required": ["width", "height"], "properties": { "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } } }, "duration_ms": { "type": "integer", "minimum": 0 }, "captions": { "type": "array", "items": { "$ref": "#/$defs/CaptionTrack" } } }
     },
     "Asset": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "project_id", "kind", "metadata", "created_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "kind": { "type": "string", "enum": ["image", "video", "audio", "document"] }, "metadata": { "type": "object", "additionalProperties": true }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "kind": { "type": "string", "enum": ["image", "video", "audio", "document"] }, "metadata": { "type": "object", "additionalProperties": true }, "status": { "type": "string", "enum": ["pending_upload", "uploading", "ready", "failed", "aborted"] }, "content_type": { "type": "string", "maxLength": 255 }, "byte_size": { "type": "integer", "minimum": 0 }, "upload": { "$ref": "#/$defs/UploadIntent" }, "media": { "$ref": "#/$defs/MediaPreview" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "TaskStage": {
+      "type": "object", "additionalProperties": false, "required": ["id", "label", "state"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "label": { "type": "string", "minLength": 1, "maxLength": 200 }, "state": { "type": "string", "enum": ["pending", "active", "complete", "failed"] }, "percent": { "type": "integer", "minimum": 0, "maximum": 100 } }
+    },
+    "TaskProgress": {
+      "type": "object", "additionalProperties": false, "required": ["stage_id", "percent"],
+      "properties": { "stage_id": { "$ref": "#/$defs/Id" }, "percent": { "type": "integer", "minimum": 0, "maximum": 100 }, "message": { "type": "string", "maxLength": 1000 } }
     },
     "Task": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "type", "state", "revision_id", "attempt", "created_at", "updated_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "parent_task_id": { "$ref": "#/$defs/Id" }, "type": { "type": "string", "enum": ["generation", "render", "export"] }, "state": { "$ref": "./task-state.schema.json" }, "attempt": { "type": "integer", "minimum": 1 }, "created_at": { "$ref": "#/$defs/Timestamp" }, "updated_at": { "$ref": "#/$defs/Timestamp" }, "result": { "type": "object", "additionalProperties": true }, "error": { "$ref": "./error.schema.json#/$defs/Error" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "parent_task_id": { "$ref": "#/$defs/Id" }, "type": { "type": "string", "enum": ["generation", "render", "export"] }, "state": { "$ref": "./task-state.schema.json" }, "attempt": { "type": "integer", "minimum": 1 }, "progress": { "$ref": "#/$defs/TaskProgress" }, "stages": { "type": "array", "items": { "$ref": "#/$defs/TaskStage" } }, "media_asset_id": { "$ref": "#/$defs/Id" }, "preview_asset_id": { "$ref": "#/$defs/Id" }, "created_at": { "$ref": "#/$defs/Timestamp" }, "updated_at": { "$ref": "#/$defs/Timestamp" }, "result": { "type": "object", "additionalProperties": true }, "error": { "$ref": "./error.schema.json#/$defs/Error" } }
     },
     "Approval": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "state", "created_at"],
@@ -41,7 +61,19 @@
     },
     "Export": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "approval_id", "state", "created_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "approval_id": { "$ref": "#/$defs/Id" }, "state": { "$ref": "./task-state.schema.json" }, "download_url": { "type": "string", "format": "uri", "pattern": "^https://" }, "download_url_expires_at": { "$ref": "#/$defs/Timestamp" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "approval_id": { "$ref": "#/$defs/Id" }, "state": { "$ref": "./task-state.schema.json" }, "profile": { "type": "string", "maxLength": 100 }, "name": { "type": "string", "maxLength": 255 }, "download_url": { "type": "string", "format": "uri", "pattern": "^https://" }, "download_url_expires_at": { "$ref": "#/$defs/Timestamp" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "StoryboardScene": {
+      "type": "object", "additionalProperties": false, "required": ["id", "purpose", "duration", "visual", "narration"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "purpose": { "type": "string", "minLength": 1, "maxLength": 100 }, "duration": { "type": "string", "minLength": 1, "maxLength": 50 }, "visual": { "type": "string", "maxLength": 2000 }, "narration": { "type": "string", "maxLength": 2000 } }
+    },
+    "Candidate": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "summary", "duration", "mood"],
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "name": { "type": "string", "maxLength": 200 }, "summary": { "type": "string", "maxLength": 2000 }, "duration": { "type": "string", "maxLength": 50 }, "mood": { "type": "string", "maxLength": 100 } }
+    },
+    "WorkflowProjection": {
+      "type": "object", "additionalProperties": false, "required": ["scenes", "candidates"],
+      "properties": { "scenes": { "type": "array", "items": { "$ref": "#/$defs/StoryboardScene" } }, "candidates": { "type": "array", "items": { "$ref": "#/$defs/Candidate" } }, "selected_candidate_id": { "type": ["string", "null"], "maxLength": 128 }, "render_task_id": { "type": ["string", "null"], "maxLength": 128 } }
     },
     "List": { "type": "object", "additionalProperties": false, "required": ["items"], "properties": { "items": { "type": "array", "items": {} }, "next_cursor": { "type": ["string", "null"], "maxLength": 256 } } },
     "Health": { "type": "object", "additionalProperties": false, "required": ["status"], "properties": { "status": { "const": "ok" } } },

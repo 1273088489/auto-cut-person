@@ -21,6 +21,31 @@ Primary owner: `api-platform-engineer`.
   provider-replay tests. Values are synthetic and must never be replaced with
   provider credentials or live URLs.
 
+## Web runtime projection (v1 additive)
+
+The workspace contract exposes the read/write operations needed to reload a
+browser session without reconstructing state from task internals:
+
+- `GET /v1/workspaces/{workspaceId}` and list/detail operations for assets,
+  approvals, tasks, and exports.
+- Asset creation may return an optional Control Plane-issued `upload` intent.
+  The browser uploads with its URL/method/headers, then calls the explicit
+  `upload/complete` or `upload/abort` operation. These URLs are short-lived
+  object-storage URLs; Provider URLs and credentials are never part of the
+  response.
+- Assets may expose an optional `media` preview projection containing a
+  short-lived `preview_url`, MIME type, dimensions, duration, and caption track
+  URLs (`url`, expiry, language, kind, and label).
+- Tasks may expose typed `progress` and `stages`, retry with a new attempt via
+  `POST .../tasks/{taskId}/retry`, retain `parent_task_id`, and identify the
+  normalized `media_asset_id` and `preview_asset_id` produced by a render.
+- Revisions may expose a normalized `projection` containing storyboard scenes,
+  candidates, the selected candidate, and its render task association.
+
+Session lifecycle is intentionally outside this contract. The host injects and
+renews the Bearer credential; the Web client stops at the host re-auth boundary
+on `401`. Control Plane does not publish login, refresh, or logout endpoints.
+
 ## Compatibility
 
 The public contract is versioned under `/v1`. Additive fields must be optional
