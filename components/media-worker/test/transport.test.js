@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import test from "node:test";
 import {
@@ -89,6 +90,58 @@ test("safe downloader rejects mixed DNS, redirect rebinding, length and fake med
     requestImpl: async () => Object.assign(Readable.from([Buffer.from("not-a-video")]), { statusCode: 200, headers: { "content-type": "video/mp4" } })
   });
   await assert.rejects(fake.download("https://media.invalid/video.mp4", { requireMediaValidation: true }), { code: "OUTPUT_VALIDATION_FAILED" });
+});
+
+test("safe downloader accepts only a credential-free HTTP controlled egress proxy", () => {
+  assert.throws(() => new SafeHttpDownloader({ proxyUrl: "https://egress-proxy:3128" }), /credential-free HTTP origin/);
+  assert.throws(() => new SafeHttpDownloader({ proxyUrl: "http://user:pass@egress-proxy:3128" }), /credential-free HTTP origin/);
+  assert.throws(() => new SafeHttpDownloader({ proxyUrl: "http://egress-proxy:3128/path" }), /credential-free HTTP origin/);
+  assert.doesNotThrow(() => new SafeHttpDownloader({ proxyUrl: "http://egress-proxy:3128" }));
+});
+
+test("safe downloader builds a CONNECT and reuses its TLS socket without direct fallback", async () => {
+  const calls = { connect: [], tls: [], https: [] };
+  const tunnelSocket = new EventEmitter();
+  tunnelSocket.destroy = () => {};
+  const tlsSocket = new EventEmitter();
+  tlsSocket.destroy = () => {};
+  const request = () => {
+    const value = new EventEmitter();
+    value.end = () => {};
+    value.destroy = () => {};
+    return value;
+  };
+  const downloader = new SafeHttpDownloader({
+    proxyUrl: "http://egress-proxy:3128",
+    resolver: async () => [{ address: "93.184.216.34" }],
+    httpRequestImpl: (options) => {
+      calls.connect.push(options);
+      const value = request();
+      queueMicrotask(() => value.emit("connect", { statusCode: 200 }, tunnelSocket));
+      return value;
+    },
+    tlsConnectImpl: (options) => {
+      calls.tls.push(options);
+      queueMicrotask(() => tlsSocket.emit("secureConnect"));
+      return tlsSocket;
+    },
+    httpsRequestImpl: (options, callback) => {
+      calls.https.push(options);
+      const value = request();
+      queueMicrotask(() => callback(Object.assign(Readable.from([Buffer.from("fixture")]), {
+        statusCode: 200, headers: { "content-type": "application/octet-stream" }
+      })));
+      return value;
+    }
+  });
+  const result = await downloader.download("https://media.invalid/result", { contentType: "application/octet-stream" });
+  assert.equal(result.body.toString(), "fixture");
+  assert.equal(calls.connect[0].host, "egress-proxy");
+  assert.equal(calls.connect[0].path, "media.invalid:443");
+  assert.equal(calls.tls[0].socket, tunnelSocket);
+  assert.equal(calls.tls[0].servername, "media.invalid");
+  assert.equal(calls.https[0].createConnection(), tlsSocket);
+  assert.equal(calls.https[0].hostname, "media.invalid");
 });
 
 test("shared address policy rejects reserved IPv4/IPv6 literals and unsafe HTTP gateway origins", async () => {

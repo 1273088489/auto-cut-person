@@ -58,10 +58,17 @@ compose() {
   docker compose --env-file "$env_file" -f "$compose_file" "$@"
 }
 
-active_writers=$(compose --profile application ps --status running --services control-plane media-worker)
+active_writers=$(compose --profile application ps --status running --status restarting --services control-plane media-worker)
 if [ -n "$active_writers" ]; then
   printf 'Refusing restore while application writers are running.\n' >&2
   exit 1
+fi
+if [ -f "$source_dir/new-api-postgres.dump" ]; then
+  gateway_writers=$(compose --profile gateway ps --status running --status restarting --services new-api gateway-adapter)
+  if [ -n "$gateway_writers" ]; then
+    printf 'Refusing gateway database restore while gateway writers are running.\n' >&2
+    exit 1
+  fi
 fi
 
 compose up -d --wait postgres minio minio-init

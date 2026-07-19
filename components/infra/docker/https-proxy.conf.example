@@ -1,0 +1,6 @@
+# Install only after explicit approval and replace this reserved endpoint in the
+# operator's terminal. Never commit the resulting private value.
+[Service]
+Environment="HTTP_PROXY=http://proxy.example.invalid:3128"
+Environment="HTTPS_PROXY=http://proxy.example.invalid:3128"
+Environment="NO_PROXY=localhost,127.0.0.1"

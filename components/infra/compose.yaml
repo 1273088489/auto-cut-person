@@ -127,7 +127,9 @@ services:
     volumes:
       - new-api-postgres-data:/var/lib/postgresql/data
     networks:
-      - gateway-internal
+      gateway-internal:
+        aliases:
+          - new-api-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
@@ -135,25 +137,120 @@ services:
       retries: 20
       start_period: 10s
 
+  egress-proxy:
+    <<: *service-defaults
+    profiles: ["gateway", "application"]
+    build:
+      context: ./egress-proxy
+      dockerfile: Dockerfile
+    image: ${EGRESS_PROXY_IMAGE:-auto-cut/egress-proxy:local}
+    command: ["--host", "0.0.0.0", "--port", "3128"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m,mode=0700,uid=65532,gid=65532
+    networks:
+      - gateway-upstream
+      - egress-control
+      - egress-uplink
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:3128/healthz', headers={'Host':'localhost'}), timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
   new-api:
     <<: *service-defaults
     profiles: ["gateway"]
-    image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4}
+    image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4.2@sha256:12c9737a7359a6f275b8b1c019bdb1f90f206bb85f8d74004efa4a7effe332ea}
+    user: "65532:65532"
+    entrypoint: ["/bin/sh", "/opt/auto-cut/new-api-entrypoint.sh"]
+    command: ["--log-dir", "/tmp/new-api-logs"]
     depends_on:
       new-api-postgres:
         condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
     environment:
-      SQL_DSN: postgres://${NEW_API_DB_USER:-newapi}:${NEW_API_DB_PASSWORD:?run scripts/bootstrap.sh first}@new-api-postgres:5432/${NEW_API_DB_NAME:-newapi}
-      SESSION_SECRET: ${NEW_API_SESSION_SECRET:?run scripts/bootstrap.sh first}
-      AGNES_API_BASE_URL: ${AGNES_API_BASE_URL:?run scripts/bootstrap.sh first}
-      AGNES_API_KEY: ${AGNES_API_KEY:?run scripts/bootstrap.sh first}
-    ports:
-      - "127.0.0.1:${NEW_API_PORT:-3000}:3000"
+      NEW_API_DB_NAME: ${NEW_API_DB_NAME:-newapi}
+      NEW_API_DB_USER: ${NEW_API_DB_USER:-newapi}
+      NEW_API_DB_PASSWORD_FILE: /run/secrets/new_api_db_password
+      NEW_API_SESSION_SECRET_FILE: /run/secrets/new_api_session_secret
+      HTTPS_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: 127.0.0.1,localhost,new-api-postgres
+      no_proxy: 127.0.0.1,localhost,new-api-postgres
+      TZ: ${TZ:-Asia/Shanghai}
+    secrets:
+      - new_api_db_password
+      - new_api_session_secret
+    volumes:
+      - ../new-api-gateway/scripts/new-api-entrypoint.sh:/opt/auto-cut/new-api-entrypoint.sh:ro
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=65532,gid=65532
+    read_only: true
     networks:
       - gateway-internal
+      - gateway-upstream
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -q '\"success\":true'"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  gateway-adapter:
+    <<: *service-defaults
+    profiles: ["gateway"]
+    build:
+      context: ../new-api-gateway
+      dockerfile: Dockerfile
+    image: ${GATEWAY_ADAPTER_IMAGE:-auto-cut/new-api-gateway-adapter:local}
+    depends_on:
+      new-api:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
+    environment:
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: 8080
+      GATEWAY_STATE_DB: /var/lib/auto-cut-gateway/runtime.sqlite3
+      GATEWAY_UPSTREAM_TIMEOUT_SECONDS: ${GATEWAY_UPSTREAM_TIMEOUT_SECONDS:-15}
+      WORKER_GATEWAY_TOKEN_FILE: /run/secrets/worker_gateway_token
+      NEW_API_GATEWAY_TOKEN_FILE: /run/secrets/new_api_gateway_token
+      AGNES_VIDEO_API_KEY_FILE: /run/secrets/agnes_video_api_key
+      NEW_API_UPSTREAM_BASE_URL: http://new-api:3000
+      AGNES_VIDEO_BASE_URL: ${AGNES_VIDEO_BASE_URL:-https://provider.invalid}
+      HTTPS_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: 127.0.0.1,localhost,new-api
+      no_proxy: 127.0.0.1,localhost,new-api
+    secrets:
+      - worker_gateway_token
+      - new_api_gateway_token
+      - agnes_video_api_key
+    volumes:
+      - gateway-adapter-state:/var/lib/auto-cut-gateway
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=65532,gid=65532
+    read_only: true
+    ports:
+      - "127.0.0.1:${GATEWAY_ADAPTER_PORT:-3080}:8080"
+    networks:
+      - gateway-upstream
       - gateway-access
     cap_drop:
       - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
 
   control-plane:
     <<: *service-defaults
@@ -182,9 +279,20 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+      egress-proxy:
+        condition: service_healthy
+      gateway-adapter:
+        condition: service_healthy
+        required: false
+    environment:
+      HTTPS_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
+      no_proxy: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
     networks:
       - app-internal
       - gateway-access
+      - egress-control
     cap_drop:
       - ALL
 
@@ -195,9 +303,17 @@ networks:
   gateway-internal:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-internal
     internal: true
+  gateway-upstream:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-upstream
+    internal: true
   gateway-access:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-access
     internal: true
+  egress-control:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-egress-control
+    internal: true
+  egress-uplink:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-egress-uplink
 
 volumes:
   postgres-data:
@@ -208,6 +324,8 @@ volumes:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-minio-data
   new-api-postgres-data:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-new-api-postgres-data
+  gateway-adapter-state:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-adapter-state
 
 secrets:
   postgres_password:
@@ -220,3 +338,11 @@ secrets:
     file: ${SECRETS_DIR:-.runtime/secrets}/minio_root_password
   new_api_db_password:
     file: ${SECRETS_DIR:-.runtime/secrets}/new_api_db_password
+  new_api_session_secret:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_session_secret
+  worker_gateway_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/worker_gateway_token
+  new_api_gateway_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/new_api_gateway_token
+  agnes_video_api_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/agnes_video_api_key
