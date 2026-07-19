@@ -17,6 +17,8 @@ test("Agnes stores both IDs and polls status/result with video_id", async () => 
   const transport = new FixtureAgnesTransport({ submission, polls: [queued, completed] });
   const provider = new AgnesVideoProvider({ transport, webhookSecret: "synthetic-test-secret" });
   const reference = await provider.submit({
+    request_id: "request-fixture-001",
+    idempotency_key: "idempotency-fixture-001",
     kind: "video",
     model: "agnes-video-v2",
     prompt: "Synthetic prompt",
@@ -28,6 +30,8 @@ test("Agnes stores both IDs and polls status/result with video_id", async () => 
     taskId: "task-fixture-001",
     videoId: "video-fixture-001"
   });
+  assert.equal(transport.calls.submit[0].request_id, "request-fixture-001");
+  assert.equal(transport.calls.submit[0].idempotency_key, "idempotency-fixture-001");
   assert.deepEqual(await provider.status(reference), { state: "queued" });
   assert.equal((await provider.result(reference)).temporaryUrl, "https://provider.invalid/fixtures/video-001.mp4");
   assert.deepEqual(transport.calls.poll, [

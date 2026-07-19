@@ -10,4 +10,14 @@ export {
   InMemoryWebhookInbox
 } from "./stores.js";
 export { MediaWorker, assertSafeProviderUrl } from "./worker.js";
+export { DurableWorkerStore, DurableWebhookInbox, ReceiptBackedObjectStore } from "./durable-store.js";
+export { RedisQueueSignals } from "./redis-signals.js";
+export { runWorkerMigrations } from "./migrations.js";
+export { DurableMediaRuntime, DurableQueueRuntime } from "./runtime.js";
+export {
+  ControlPlaneTaskLeasePort,
+  ControlPlaneTaskRuntime,
+  assertControlPlaneTaskLeasePort
+} from "./control-plane-port.js";
+export { createHealthService, evaluateHealthRequest } from "./health.js";
 export { sanitize, sanitizeErrorContract, sanitizeForLog } from "../../contracts/security/v1/sanitizer.mjs";

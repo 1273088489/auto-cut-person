@@ -27,17 +27,20 @@ export class AgnesVideoProvider extends Provider {
     this.webhookSecret = webhookSecret;
   }
 
-  async submit(request) {
+  async submit(request, { signal } = {}) {
     if (request.kind !== "video") {
       throw new WorkerError("UNSUPPORTED_CAPABILITY", "Agnes Video accepts video requests only");
     }
     const response = await this.transport.submit({
+      request_id: request.request_id,
+      idempotency_key: request.idempotency_key,
       model: request.model,
       prompt: request.prompt,
       duration: request.duration_seconds,
       aspect_ratio: request.aspect_ratio,
       inputs: request.inputs ?? [],
-      options: request.options ?? {}
+      options: request.options ?? {},
+      signal
     });
     const taskId = requiredString(dataField(response, "task_id"), "task_id");
     const videoId = requiredString(dataField(response, "video_id"), "video_id");
@@ -98,6 +101,7 @@ export class AgnesVideoProvider extends Provider {
     const state = STATUS_MAP[raw];
     if (!state) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Webhook has an unsupported state");
     return {
+      provider: "agnes",
       eventId: requiredString(dataField(payload, "event_id"), "event_id"),
       externalJobId: requiredString(dataField(payload, "task_id"), "task_id"),
       videoId: requiredString(dataField(payload, "video_id"), "video_id"),
