@@ -40,6 +40,10 @@ const ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const DEFAULT_BODY_LIMIT = 1024 * 1024;
 const MAX_SHUTDOWN_TIMEOUT_MS = 60_000;
 const JSON_LIMITS = Object.freeze({ maxDepth: 16, maxNodes: 4096, maxArrayItems: 256, maxObjectKeys: 128, maxStringLength: 100_000 });
+const WEB_RUNTIME_METHODS = Object.freeze([
+  "listAssets", "completeAssetUpload", "abortAssetUpload", "getTaskInWorkspace", "retryTask",
+  "listApprovals", "getApproval", "listExports", "getExport", "getExportStatus"
+]);
 
 class ApiError extends Error {
   constructor(status, code, message, retryable = false) {
@@ -74,12 +78,14 @@ export function createHttpService({
   const readiness = () => {
     const durable = typeof controlPlane.isReady === "function";
     const repositoryReady = durable ? controlPlane.isReady() : true;
-    const ready = listening && !stopping && repositoryReady;
+    const webRuntimeReady = WEB_RUNTIME_METHODS.every((method) => typeof controlPlane[method] === "function");
+    const ready = listening && !stopping && repositoryReady && (!durable || webRuntimeReady);
     return {
       status: ready ? "ready" : "not_ready",
       dependencies: {
         http_listener: listening && !stopping ? "ready" : "not_ready",
-        [durable ? "postgresql_repository" : "in_memory_repository"]: repositoryReady ? "ready" : "not_ready"
+        [durable ? "postgresql_repository" : "in_memory_repository"]: repositoryReady ? "ready" : "not_ready",
+        ...(durable ? { web_runtime_contract: webRuntimeReady ? "ready" : "not_ready" } : {})
       }
     };
   };
@@ -227,6 +233,13 @@ async function dispatch(context) {
     return sendJson(response, 201, workspaceDto(workspace));
   }
 
+  const workspacePath = matchPath(url.pathname, "/v1/workspaces/:workspaceId");
+  if (workspacePath && method === "GET") {
+    const workspaceId = validateId(workspacePath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    return sendJson(response, 200, workspaceDto(await context.controlPlane.getWorkspace(actor, workspaceId)));
+  }
+
   const projects = matchPath(url.pathname, "/v1/workspaces/:workspaceId/projects");
   if (projects) {
     const workspaceId = validateId(projects.workspaceId, "workspaceId");
@@ -274,6 +287,11 @@ async function dispatch(context) {
   }
 
   const assets = matchPath(url.pathname, "/v1/workspaces/:workspaceId/assets");
+  if (assets && method === "GET") {
+    const workspaceId = validateId(assets.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    return sendJson(response, 200, listDto((await context.controlPlane.listAssets(actor, workspaceId)).map(assetDto)));
+  }
   if (assets && method === "POST") {
     const workspaceId = validateId(assets.workspaceId, "workspaceId");
     await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
@@ -292,6 +310,42 @@ async function dispatch(context) {
       idempotencyKey
     });
     return sendJson(response, 201, assetDto(asset));
+  }
+
+  const assetPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/assets/:assetId");
+  if (assetPath && method === "GET") {
+    const workspaceId = validateId(assetPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    const asset = await context.controlPlane.getAsset(actor, validateId(assetPath.assetId, "assetId"), workspaceId);
+    if (!asset) throw new ResourceNotFoundError();
+    return sendJson(response, 200, assetDto(asset));
+  }
+
+  const uploadComplete = matchPath(url.pathname, "/v1/workspaces/:workspaceId/assets/:assetId/upload/complete");
+  if (uploadComplete && method === "POST") {
+    const workspaceId = validateId(uploadComplete.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    const idempotencyKey = idempotencyHeader(request);
+    const body = await readOptionalJson(request, context.bodyLimitBytes);
+    validateObject(body, ["etag", "content_type", "byte_size"], []);
+    rejectIdentityBody(body);
+    const asset = await context.controlPlane.completeAssetUpload(actor, workspaceId, validateId(uploadComplete.assetId, "assetId"), {
+      etag: validateOptionalString(body.etag, "etag", { max: 512 }) ?? null,
+      contentType: validateOptionalString(body.content_type, "content_type", { max: 255 }) ?? null,
+      byteSize: body.byte_size === undefined ? null : validateInteger(body.byte_size, "byte_size", { min: 0 }),
+      idempotencyKey
+    });
+    return sendJson(response, 200, assetDto(asset));
+  }
+
+  const uploadAbort = matchPath(url.pathname, "/v1/workspaces/:workspaceId/assets/:assetId/upload/abort");
+  if (uploadAbort && method === "POST") {
+    const workspaceId = validateId(uploadAbort.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    const idempotencyKey = idempotencyHeader(request);
+    await ensureEmptyBody(request);
+    const asset = await context.controlPlane.abortAssetUpload(actor, workspaceId, validateId(uploadAbort.assetId, "assetId"), { idempotencyKey });
+    return sendJson(response, 200, assetDto(asset));
   }
 
   const tasks = matchPath(url.pathname, "/v1/workspaces/:workspaceId/tasks");
@@ -329,7 +383,31 @@ async function dispatch(context) {
     return sendJson(response, 202, taskDto(task));
   }
 
+  const taskPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/tasks/:taskId");
+  if (taskPath && method === "GET") {
+    const workspaceId = validateId(taskPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    const task = await context.controlPlane.getTaskInWorkspace(actor, workspaceId, validateId(taskPath.taskId, "taskId"));
+    if (!task) throw new ResourceNotFoundError();
+    return sendJson(response, 200, taskDto(task));
+  }
+
+  const taskRetry = matchPath(url.pathname, "/v1/workspaces/:workspaceId/tasks/:taskId/retry");
+  if (taskRetry && method === "POST") {
+    const workspaceId = validateId(taskRetry.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    const idempotencyKey = idempotencyHeader(request);
+    await ensureEmptyBody(request);
+    const task = await context.controlPlane.retryTask(actor, workspaceId, validateId(taskRetry.taskId, "taskId"), { idempotencyKey });
+    return sendJson(response, 202, taskDto(task));
+  }
+
   const approvals = matchPath(url.pathname, "/v1/workspaces/:workspaceId/approvals");
+  if (approvals && method === "GET") {
+    const workspaceId = validateId(approvals.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    return sendJson(response, 200, listDto((await context.controlPlane.listApprovals(actor, workspaceId)).map(approvalDto)));
+  }
   if (approvals && method === "POST") {
     const workspaceId = validateId(approvals.workspaceId, "workspaceId");
     await authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
@@ -346,7 +424,20 @@ async function dispatch(context) {
     return sendJson(response, 201, approvalDto(approval));
   }
 
+  const approvalPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/approvals/:approvalId");
+  if (approvalPath && method === "GET") {
+    const workspaceId = validateId(approvalPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    const approval = await context.controlPlane.getApproval(actor, workspaceId, validateId(approvalPath.approvalId, "approvalId"));
+    return sendJson(response, 200, approvalDto(approval));
+  }
+
   const exportsPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/exports");
+  if (exportsPath && method === "GET") {
+    const workspaceId = validateId(exportsPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    return sendJson(response, 200, listDto((await context.controlPlane.listExports(actor, workspaceId)).map(exportDto)));
+  }
   if (exportsPath && method === "POST") {
     const workspaceId = validateId(exportsPath.workspaceId, "workspaceId");
     await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
@@ -363,6 +454,22 @@ async function dispatch(context) {
       idempotencyKey
     });
     return sendJson(response, 202, exportDto(exportRecord));
+  }
+
+  const exportPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/exports/:exportId");
+  if (exportPath && method === "GET") {
+    const workspaceId = validateId(exportPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    const record = await context.controlPlane.getExport(actor, workspaceId, validateId(exportPath.exportId, "exportId"));
+    return sendJson(response, 200, exportDto(record));
+  }
+
+  const exportStatus = matchPath(url.pathname, "/v1/workspaces/:workspaceId/exports/:exportId/status");
+  if (exportStatus && method === "GET") {
+    const workspaceId = validateId(exportStatus.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    const record = await context.controlPlane.getExportStatus(actor, workspaceId, validateId(exportStatus.exportId, "exportId"));
+    return sendJson(response, 200, exportDto(record));
   }
 
   const download = matchPath(url.pathname, "/v1/workspaces/:workspaceId/exports/:exportId/download");
@@ -459,6 +566,19 @@ async function readJson(request, limit) {
   validatePlainObject(body, "request body");
   validateJsonStructure(body);
   return body;
+}
+
+async function readOptionalJson(request, limit) {
+  const length = request.headers["content-length"];
+  if (length === "0") {
+    await ensureEmptyBody(request);
+    return {};
+  }
+  if (length === undefined && request.headers["content-type"] === undefined) {
+    await ensureEmptyBody(request);
+    return {};
+  }
+  return readJson(request, limit);
 }
 
 async function ensureEmptyBody(request) {
@@ -671,25 +791,50 @@ function projectDto(value) {
 }
 
 function revisionDto(value) {
-  return {
+  return compact({
     id: value.id,
     workspace_id: value.workspaceId,
     project_id: value.projectId,
     version: value.version,
     manifest: projectPublicData(value.manifest),
+    projection: value.projection ? workflowProjectionDto(value.projection) : undefined,
     created_at: value.createdAt
-  };
+  });
 }
 
 function assetDto(value) {
-  return {
+  return compact({
     id: value.id,
     workspace_id: value.workspaceId,
     project_id: value.projectId,
     kind: value.kind,
     metadata: projectPublicData(value.metadata),
+    status: value.status,
+    content_type: value.contentType,
+    byte_size: value.byteSize,
+    upload: value.upload ? {
+      upload_id: value.upload.uploadId,
+      upload_url: value.upload.uploadUrl,
+      method: value.upload.method,
+      headers: projectPublicHeaders(value.upload.headers),
+      expires_at: value.upload.expiresAt
+    } : undefined,
+    media: value.media ? {
+      preview_url: value.media.previewUrl,
+      expires_at: value.media.expiresAt,
+      content_type: value.media.contentType,
+      dimensions: value.media.dimensions,
+      duration_ms: value.media.durationMs,
+      captions: value.media.captions.map((caption) => ({
+        url: caption.url,
+        expires_at: caption.expiresAt,
+        language: caption.language,
+        kind: caption.kind,
+        label: caption.label
+      }))
+    } : undefined,
     created_at: value.createdAt
-  };
+  });
 }
 
 function taskDto(value) {
@@ -702,6 +847,14 @@ function taskDto(value) {
     type: value.type,
     state: value.status,
     attempt: value.attempt,
+    progress: value.progress ? compact({
+      stage_id: value.progress.stageId,
+      percent: value.progress.percent,
+      message: value.progress.message
+    }) : undefined,
+    stages: value.stages?.map((stage) => compact({ id: stage.id, label: stage.label, state: stage.state, percent: stage.percent })),
+    media_asset_id: value.mediaAssetId,
+    preview_asset_id: value.previewAssetId,
     created_at: value.createdAt,
     updated_at: value.updatedAt,
     result: value.result === undefined ? undefined : projectPublicData(value.result),
@@ -728,10 +881,30 @@ function exportDto(value) {
     render_task_id: value.renderTaskId,
     approval_id: value.approvalId,
     state: value.state,
+    profile: value.profile,
+    name: value.name,
     download_url: value.downloadUrl,
     download_url_expires_at: value.downloadUrlExpiresAt,
     created_at: value.createdAt
   });
+}
+
+function workflowProjectionDto(value) {
+  return {
+    scenes: value.scenes.map((scene) => ({ ...scene })),
+    candidates: value.candidates.map((candidate) => ({ ...candidate })),
+    selected_candidate_id: value.selectedCandidateId ?? null,
+    render_task_id: value.renderTaskId ?? null
+  };
+}
+
+function projectPublicHeaders(headers) {
+  if (!isPlainObject(headers)) return {};
+  const result = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (!isForbiddenPublicDataKey(normalizeKey(key)) && typeof value === "string") result[key] = redactString(value, 4096);
+  }
+  return result;
 }
 
 function compact(value) {

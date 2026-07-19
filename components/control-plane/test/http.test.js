@@ -320,7 +320,10 @@ test("versioned workflow projects contract DTOs and enforces revision, approval,
     }
   });
   assert.equal(asset.status, 201);
-  assert.deepEqual(Object.keys(asset.body).sort(), ["created_at", "id", "kind", "metadata", "project_id", "workspace_id"]);
+  assert.deepEqual(Object.keys(asset.body).sort(), ["byte_size", "content_type", "created_at", "id", "kind", "metadata", "project_id", "status", "upload", "workspace_id"]);
+  assert.equal(asset.body.status, "pending_upload");
+  assert.match(asset.body.upload.upload_url, /^https:\/\/objects\.auto-cut\.invalid\/upload\//);
+  assert.deepEqual(asset.body.upload.headers, { "Content-Type": "video/mp4" });
   assert.equal("objectKey" in asset.body, false);
   assert.deepEqual(asset.body.metadata, { label: "source" });
   assert.doesNotMatch(JSON.stringify(asset.body), new RegExp(canary));
@@ -481,6 +484,129 @@ test("versioned workflow projects contract DTOs and enforces revision, approval,
   ]) {
     assert.doesNotMatch(JSON.stringify({ revision: revision.body, asset: asset.body, task: projectedTask }), new RegExp(opaqueSecret));
   }
+});
+
+test("web runtime routes expose synthetic upload, media, retry, and reload projections without private storage data", async (t) => {
+  const { baseUrl, controlPlane, workspace } = await fixture(t);
+  const workspaceRead = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}`, { token: "viewer-token" });
+  assert.equal(workspaceRead.status, 200);
+  assert.equal(workspaceRead.body.id, workspace.id);
+
+  const project = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-project-0001", body: { name: "Web synthetic" }
+  });
+  const revision = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.body.id}/revisions`, {
+    method: "POST",
+    token: "member-token",
+    idempotencyKey: "web-revision-001",
+    body: {
+      manifest: {
+        projection: {
+          scenes: [{ id: "scene-1", purpose: "hook", duration: "3s", visual: "shop", narration: "hello" }],
+          candidates: [{ id: "candidate-1", name: "A", summary: "vertical", duration: "15s", mood: "bright" }],
+          selected_candidate_id: "candidate-1"
+        }
+      }
+    }
+  });
+  assert.deepEqual(revision.body.projection, {
+    scenes: [{ id: "scene-1", purpose: "hook", duration: "3s", visual: "shop", narration: "hello" }],
+    candidates: [{ id: "candidate-1", name: "A", summary: "vertical", duration: "15s", mood: "bright" }],
+    selected_candidate_id: "candidate-1",
+    render_task_id: null
+  });
+
+  const pending = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/assets`, {
+    method: "POST",
+    token: "member-token",
+    idempotencyKey: "web-asset-00001",
+    body: {
+      project_id: project.body.id,
+      kind: "video",
+      upload_intent: { content_type: "video/mp4", byte_size: 4096 },
+      metadata: { media: { width: 720, height: 1280, duration_ms: 15000, captions: [{ language: "zh-CN", kind: "subtitles", label: "简体中文" }] } }
+    }
+  });
+  assert.equal(pending.body.status, "pending_upload");
+  assert.equal(pending.body.upload.method, "PUT");
+  assert.match(pending.body.upload.upload_url, /^https:\/\/objects\.auto-cut\.invalid\//);
+  assert.equal(JSON.stringify(pending.body).includes("object_key"), false);
+
+  const completed = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/assets/${pending.body.id}/upload/complete`, {
+    method: "POST",
+    token: "member-token",
+    idempotencyKey: "web-complete-001",
+    body: { etag: "synthetic-etag", content_type: "video/mp4", byte_size: 4096 }
+  });
+  assert.equal(completed.status, 200);
+  assert.equal(completed.body.status, "ready");
+  assert.equal("upload" in completed.body, false);
+  assert.deepEqual(completed.body.media.dimensions, { width: 720, height: 1280 });
+  assert.match(completed.body.media.preview_url, /^https:\/\/objects\.auto-cut\.invalid\/preview\//);
+  assert.match(completed.body.media.captions[0].url, /^https:\/\/objects\.auto-cut\.invalid\/captions\//);
+
+  const assetList = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/assets`, { token: "viewer-token" });
+  const assetRead = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/assets/${pending.body.id}`, { token: "viewer-token" });
+  assert.equal(assetList.body.items.length, 1);
+  assert.deepEqual(assetRead.body, completed.body);
+
+  const abortable = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/assets`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-asset-00002",
+    body: { project_id: project.body.id, kind: "image", upload_intent: { content_type: "image/jpeg", byte_size: 12 } }
+  });
+  const aborted = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/assets/${abortable.body.id}/upload/abort`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-abort-00001"
+  });
+  assert.equal(aborted.body.status, "aborted");
+
+  const render = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-render-0001",
+    body: { type: "render", project_id: project.body.id, revision_id: revision.body.id }
+  });
+  controlPlane.setTaskProjection(OWNER, render.body.id, {
+    progress: { stageId: "compose", percent: 45, message: "Composing" },
+    stages: [{ id: "compose", label: "Compose", state: "active", percent: 45 }],
+    mediaAssetId: pending.body.id,
+    previewAssetId: pending.body.id
+  });
+  const renderRead = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks/${render.body.id}`, { token: "viewer-token" });
+  assert.deepEqual(renderRead.body.progress, { stage_id: "compose", percent: 45, message: "Composing" });
+  assert.equal(renderRead.body.preview_asset_id, pending.body.id);
+
+  const failed = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-failed-0001",
+    body: { type: "generation", project_id: project.body.id, revision_id: revision.body.id }
+  });
+  controlPlane.updateTaskStatus(OWNER, failed.body.id, "in_progress", { source: "synthetic-worker" });
+  controlPlane.updateTaskStatus(OWNER, failed.body.id, "failed", { source: "synthetic-worker" });
+  const retried = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks/${failed.body.id}/retry`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-retry-00001"
+  });
+  assert.equal(retried.status, 202);
+  assert.equal(retried.body.parent_task_id, failed.body.id);
+  assert.equal(retried.body.attempt, 2);
+
+  controlPlane.updateTaskStatus(OWNER, render.body.id, "in_progress", { source: "synthetic-worker" });
+  controlPlane.updateTaskStatus(OWNER, render.body.id, "succeeded", { source: "synthetic-worker" });
+  const approval = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/approvals`, {
+    method: "POST", token: "admin-token", idempotencyKey: "web-approval-01",
+    body: { revision_id: revision.body.id, render_task_id: render.body.id }
+  });
+  const approvalList = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/approvals`, { token: "viewer-token" });
+  const approvalRead = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/approvals/${approval.body.id}`, { token: "viewer-token" });
+  assert.equal(approvalList.body.items.length, 1);
+  assert.deepEqual(approvalRead.body, approval.body);
+
+  const exported = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports`, {
+    method: "POST", token: "member-token", idempotencyKey: "web-export-0001",
+    body: { revision_id: revision.body.id, render_task_id: render.body.id, approval_id: approval.body.id, profile: "vertical" }
+  });
+  const exportList = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports`, { token: "viewer-token" });
+  const exportRead = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports/${exported.body.id}`, { token: "viewer-token" });
+  const exportStatus = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports/${exported.body.id}/status`, { token: "viewer-token" });
+  assert.equal(exportList.body.items.length, 1);
+  assert.deepEqual(exportRead.body, exported.body);
+  assert.deepEqual(exportStatus.body, exported.body);
 });
 
 test("graceful stop marks readiness not-ready, drains active requests, and enforces a bound", async () => {

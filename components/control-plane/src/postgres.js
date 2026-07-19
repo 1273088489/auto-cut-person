@@ -19,7 +19,7 @@ const { Pool } = pg;
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 250;
 const TERMINAL_STATES = new Set(TERMINAL_TASK_STATES);
-const TASK_DETAIL_FIELDS = new Set(["code", "message", "retryable", "stage", "operation", "attempt", "provider_status", "request_id"]);
+const TASK_DETAIL_FIELDS = new Set(["code", "message", "retryable", "stage", "percent", "operation", "attempt", "provider_status", "request_id"]);
 const FORBIDDEN_PERSISTED_KEYS = new Set([
   "credentials", "password", "secret", "token", "apikey", "authorization",
   "headers", "providerheaders", "providerpayload", "providerresponse",
@@ -44,12 +44,16 @@ export class PostgresControlPlane {
     connection = null,
     poolOptions = {},
     migrations = {},
-    idFactory = () => randomUUID()
+    idFactory = () => randomUUID(),
+    clock = () => new Date().toISOString(),
+    signObjectUrl = syntheticObjectSigner
   } = {}) {
     if (pool && connection) throw new TypeError("Provide pool or connection, not both");
     this.pool = pool ?? createPostgresPool({ ...poolOptions, ...(connection ? { connectionString: connection } : {}) });
     this.migrations = migrations;
     this.idFactory = idFactory;
+    this.clock = clock;
+    this.signObjectUrl = signObjectUrl;
     this.ready = false;
     this.startPromise = null;
     this.closePromise = null;
@@ -180,7 +184,7 @@ export class PostgresControlPlane {
       workspace: ["SELECT * FROM workspaces WHERE id = $1", workspaceRow],
       project: ["SELECT * FROM projects WHERE id = $1", projectRow],
       revision: ["SELECT * FROM revisions WHERE id = $1", revisionRow],
-      asset: ["SELECT * FROM assets WHERE id = $1", assetRow],
+      asset: ["SELECT * FROM assets WHERE id = $1", (row) => assetForApi(this, assetRow(row))],
       task: ["SELECT * FROM tasks WHERE id = $1", taskRow],
       approval: ["SELECT * FROM approvals WHERE id = $1", approvalRow],
       export: ["SELECT * FROM exports WHERE id = $1", exportRow]
@@ -365,7 +369,7 @@ export class PostgresControlPlane {
     const workspace = required(workspaceId, "workspaceId");
     const project = required(projectId, "projectId");
     const safeMetadata = projectPersistableData(metadata);
-    const safeUploadIntent = uploadIntent === null ? null : projectPersistableData(uploadIntent);
+    const safeUploadIntent = uploadIntent === null ? null : normalizeUploadIntent(uploadIntent);
     return this._idempotent({
       tenantScope: workspace, workspaceId: workspace, operationScope: "asset.create", key: idempotencyKey,
       input: { projectId: project, kind, objectKey, uploadIntent: safeUploadIntent, metadata: safeMetadata }, resourceType: "asset"
@@ -373,26 +377,100 @@ export class PostgresControlPlane {
       await this._workspace(client, actor, workspace);
       const exists = await client.query("SELECT 1 FROM projects WHERE workspace_id = $1 AND id = $2", [workspace, project]);
       if (exists.rowCount === 0) throw new ResourceNotFoundError();
+      const assetId = `asset_${this.idFactory()}`;
+      const status = safeUploadIntent ? "pending_upload" : "ready";
       const result = await client.query(`
-        INSERT INTO assets(id, workspace_id, project_id, kind, object_key, upload_intent, metadata)
-        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
+        INSERT INTO assets(
+          id, workspace_id, project_id, kind, object_key, upload_intent, metadata,
+          status, upload_id, content_type, byte_size
+        )
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11)
         RETURNING *
       `, [
-        `asset_${this.idFactory()}`, workspace, project, required(kind, "kind"),
+        assetId, workspace, project, required(kind, "kind"),
         objectKey === null ? null : required(objectKey, "objectKey"),
-        JSON.stringify(safeUploadIntent), JSON.stringify(safeMetadata)
+        JSON.stringify(safeUploadIntent), JSON.stringify(safeMetadata), status,
+        safeUploadIntent ? `upload_${assetId}` : null,
+        safeUploadIntent?.contentType ?? null,
+        safeUploadIntent?.byteSize ?? null
       ]);
       const asset = assetRow(result.rows[0]);
       await this._record(client, actor, workspace, "asset.created", "asset", asset.id);
-      return asset;
+      return assetForApi(this, asset);
     });
   }
 
-  async getAsset(actor, assetId) {
+  async listAssets(actor, workspaceId) {
+    const workspace = required(workspaceId, "workspaceId");
+    await this._workspace(this.pool, actor, workspace);
+    const result = await this.pool.query(`
+      SELECT * FROM assets WHERE workspace_id = $1 ORDER BY created_at DESC, id DESC
+    `, [workspace]);
+    return result.rows.map((row) => assetForApi(this, assetRow(row)));
+  }
+
+  async getAsset(actor, assetId, workspaceId = null) {
     const result = await this.pool.query("SELECT * FROM assets WHERE id = $1", [required(assetId, "assetId")]);
     if (result.rowCount === 0) return null;
+    if (workspaceId !== null && result.rows[0].workspace_id !== required(workspaceId, "workspaceId")) return null;
     await this._workspace(this.pool, actor, result.rows[0].workspace_id);
-    return assetRow(result.rows[0]);
+    return assetForApi(this, assetRow(result.rows[0]));
+  }
+
+  async completeAssetUpload(actor, workspaceId, assetId, { etag = null, contentType = null, byteSize = null, idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    const id = required(assetId, "assetId");
+    return this._idempotent({
+      tenantScope: workspace, workspaceId: workspace, operationScope: `asset.complete:${id}`, key: idempotencyKey,
+      input: { assetId: id, etag, contentType, byteSize }, resourceType: "asset"
+    }, async (client) => {
+      const selected = await client.query("SELECT * FROM assets WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [workspace, id]);
+      if (selected.rowCount === 0) throw new ResourceNotFoundError();
+      await this._workspace(client, actor, workspace);
+      const current = assetRow(selected.rows[0]);
+      if (!["pending_upload", "uploading"].includes(current.status)) {
+        if (current.status === "ready") return assetForApi(this, current);
+        throw new ConflictError("asset upload is not active", "INVALID_STATE_TRANSITION");
+      }
+      const nextContentType = contentType === null ? current.contentType : required(contentType, "contentType");
+      const nextByteSize = byteSize === null ? current.byteSize : validateByteSize(byteSize);
+      const result = await client.query(`
+        UPDATE assets
+        SET status = 'ready', upload_id = NULL, upload_intent = NULL,
+            object_key = COALESCE(object_key, $3), content_type = $4,
+            byte_size = $5, etag = $6
+        WHERE workspace_id = $1 AND id = $2
+        RETURNING *
+      `, [workspace, id, `synthetic/${workspace}/${id}`, nextContentType, nextByteSize, etag === null ? null : required(etag, "etag")]);
+      await this._record(client, actor, workspace, "asset.upload_completed", "asset", id);
+      return assetForApi(this, assetRow(result.rows[0]));
+    });
+  }
+
+  async abortAssetUpload(actor, workspaceId, assetId, { idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    const id = required(assetId, "assetId");
+    return this._idempotent({
+      tenantScope: workspace, workspaceId: workspace, operationScope: `asset.abort:${id}`, key: idempotencyKey,
+      input: { assetId: id }, resourceType: "asset"
+    }, async (client) => {
+      const selected = await client.query("SELECT * FROM assets WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [workspace, id]);
+      if (selected.rowCount === 0) throw new ResourceNotFoundError();
+      await this._workspace(client, actor, workspace);
+      const current = assetRow(selected.rows[0]);
+      if (current.status === "aborted") return assetForApi(this, current);
+      if (!["pending_upload", "uploading"].includes(current.status)) {
+        throw new ConflictError("asset upload is not active", "INVALID_STATE_TRANSITION");
+      }
+      const result = await client.query(`
+        UPDATE assets
+        SET status = 'aborted', upload_id = NULL, upload_intent = NULL
+        WHERE workspace_id = $1 AND id = $2
+        RETURNING *
+      `, [workspace, id]);
+      await this._record(client, actor, workspace, "asset.upload_aborted", "asset", id);
+      return assetForApi(this, assetRow(result.rows[0]));
+    });
   }
 
   async createTemplate(actor, { workspaceId, name, manifest = {} } = {}) {
@@ -473,6 +551,95 @@ export class PostgresControlPlane {
     if (result.rowCount === 0) return null;
     await this._workspace(this.pool, actor, result.rows[0].workspace_id);
     return taskRow(result.rows[0]);
+  }
+
+  async getTaskInWorkspace(actor, workspaceId, taskId) {
+    const workspace = required(workspaceId, "workspaceId");
+    await this._workspace(this.pool, actor, workspace);
+    const result = await this.pool.query(
+      "SELECT * FROM tasks WHERE workspace_id = $1 AND id = $2",
+      [workspace, required(taskId, "taskId")]
+    );
+    return result.rowCount === 0 ? null : taskRow(result.rows[0]);
+  }
+
+  async setTaskProjection(actor, taskId, { progress = null, stages = [], mediaAssetId = null, previewAssetId = null } = {}) {
+    const id = required(taskId, "taskId");
+    const safeProgress = progress === null ? null : taskProgress(progress);
+    const safeStages = taskStages(stages);
+    return this._transaction(async (client) => {
+      const selected = await client.query("SELECT * FROM tasks WHERE id = $1 FOR UPDATE", [id]);
+      if (selected.rowCount === 0) throw new ResourceNotFoundError();
+      const workspace = selected.rows[0].workspace_id;
+      await this._workspace(client, actor, workspace, true);
+      for (const assetId of [mediaAssetId, previewAssetId]) {
+        if (assetId === null) continue;
+        const asset = await client.query(
+          "SELECT 1 FROM assets WHERE workspace_id = $1 AND id = $2",
+          [workspace, required(assetId, "assetId")]
+        );
+        if (asset.rowCount === 0) throw new ResourceNotFoundError();
+      }
+      const result = await client.query(`
+        UPDATE tasks
+        SET progress = $2::jsonb, stages = $3::jsonb,
+            media_asset_id = $4, preview_asset_id = $5, updated_at = now()
+        WHERE id = $1
+        RETURNING *
+      `, [id, JSON.stringify(safeProgress), JSON.stringify(safeStages), mediaAssetId, previewAssetId]);
+      return taskRow(result.rows[0]);
+    });
+  }
+
+  async retryTask(actor, workspaceId, taskId, { idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    const id = required(taskId, "taskId");
+    const key = required(idempotencyKey, "idempotencyKey");
+    return this._idempotent({
+      tenantScope: workspace, workspaceId: workspace, operationScope: `task.retry:${id}`, key,
+      input: { taskId: id }, resourceType: "task"
+    }, async (client) => {
+      await this._workspace(client, actor, workspace);
+      const selected = await client.query(
+        "SELECT * FROM tasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        [workspace, id]
+      );
+      if (selected.rowCount === 0) throw new ResourceNotFoundError();
+      const original = selected.rows[0];
+      if (!["failed", "expired"].includes(original.status) || original.retry_count >= original.max_retries) {
+        throw new ConflictError("task is not retryable", "INVALID_STATE_TRANSITION");
+      }
+      const retryCount = original.retry_count + 1;
+      await client.query(
+        "UPDATE tasks SET retry_count = $2, updated_at = now() WHERE id = $1",
+        [id, retryCount]
+      );
+      const statusReference = { state: "queued", source: "control-plane", updatedAt: this.clock() };
+      const retryId = `task_${this.idFactory()}`;
+      const result = await client.query(`
+        INSERT INTO tasks(
+          id, workspace_id, project_id, revision_id, parent_task_id, template_id,
+          type, idempotency_key, timeout_seconds, max_retries, retry_count,
+          attempt, status, status_reference, input, deadline_at, progress, stages,
+          media_asset_id, preview_asset_id
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6,
+          $7, $8, $9, $10, $11,
+          $12, 'queued', $13::jsonb, $14::jsonb,
+          now() + make_interval(secs => $9::integer), NULL, $15::jsonb, $16, $17
+        ) RETURNING *
+      `, [
+        retryId, workspace, original.project_id, original.revision_id, id, original.template_id,
+        original.type, key, original.timeout_seconds, original.max_retries, retryCount,
+        original.attempt + 1, JSON.stringify(statusReference), JSON.stringify(original.input),
+        JSON.stringify(original.stages ?? []), original.media_asset_id, original.preview_asset_id
+      ]);
+      await this._record(client, actor, workspace, "task.retried", "task", retryId, {
+        parentTaskId: id,
+        attempt: original.attempt + 1
+      });
+      return taskRow(result.rows[0]);
+    });
   }
 
   async listTasks(actor, workspaceId) {
@@ -732,6 +899,26 @@ export class PostgresControlPlane {
     });
   }
 
+  async listApprovals(actor, workspaceId) {
+    const workspace = required(workspaceId, "workspaceId");
+    await this._workspace(this.pool, actor, workspace);
+    const result = await this.pool.query(`
+      SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC, id DESC
+    `, [workspace]);
+    return result.rows.map(approvalRow);
+  }
+
+  async getApproval(actor, workspaceId, approvalId) {
+    const workspace = required(workspaceId, "workspaceId");
+    await this._workspace(this.pool, actor, workspace);
+    const result = await this.pool.query(
+      "SELECT * FROM approvals WHERE workspace_id = $1 AND id = $2",
+      [workspace, required(approvalId, "approvalId")]
+    );
+    if (result.rowCount === 0) throw new ResourceNotFoundError();
+    return approvalRow(result.rows[0]);
+  }
+
   async createExport(actor, { workspaceId, revisionId, renderTaskId, approvalId, profile = "default", idempotencyKey } = {}) {
     const workspace = required(workspaceId, "workspaceId");
     const revision = required(revisionId, "revisionId");
@@ -760,6 +947,30 @@ export class PostgresControlPlane {
       await this._record(client, actor, workspace, "export.created", "export", record.id, { revisionId: revision, renderTaskId: renderTask, approvalId: approval });
       return record;
     });
+  }
+
+  async listExports(actor, workspaceId) {
+    const workspace = required(workspaceId, "workspaceId");
+    await this._workspace(this.pool, actor, workspace);
+    const result = await this.pool.query(`
+      SELECT * FROM exports WHERE workspace_id = $1 ORDER BY created_at DESC, id DESC
+    `, [workspace]);
+    return result.rows.map(exportRow);
+  }
+
+  async getExport(actor, workspaceId, exportId) {
+    const workspace = required(workspaceId, "workspaceId");
+    await this._workspace(this.pool, actor, workspace);
+    const result = await this.pool.query(
+      "SELECT * FROM exports WHERE workspace_id = $1 AND id = $2",
+      [workspace, required(exportId, "exportId")]
+    );
+    if (result.rowCount === 0) throw new ResourceNotFoundError();
+    return exportRow(result.rows[0]);
+  }
+
+  async getExportStatus(actor, workspaceId, exportId) {
+    return this.getExport(actor, workspaceId, exportId);
   }
 
   async setExportDownload(actor, exportId, { downloadUrl, expiresAt } = {}) {
@@ -866,6 +1077,145 @@ function isPlainObject(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
+function normalizeUploadIntent(value) {
+  if (!isPlainObject(value)) throw new ValidationError("uploadIntent must be an object");
+  const contentType = required(value.contentType ?? value.content_type, "uploadIntent.contentType");
+  const byteSize = value.byteSize ?? value.byte_size;
+  if (!Number.isInteger(byteSize) || byteSize < 1) throw new ValidationError("uploadIntent.byteSize must be a positive integer");
+  return { contentType, byteSize };
+}
+
+function validateByteSize(value) {
+  if (!Number.isInteger(value) || value < 0) throw new ValidationError("byteSize must be a non-negative integer");
+  return value;
+}
+
+function taskProgress(progress) {
+  if (!isPlainObject(progress)) throw new ValidationError("progress must be an object");
+  const stageId = required(progress.stageId ?? progress.stage_id, "progress.stageId");
+  const percent = progress.percent;
+  if (!Number.isInteger(percent) || percent < 0 || percent > 100) throw new ValidationError("progress.percent is invalid");
+  const result = { stageId, percent };
+  if (progress.message !== undefined) result.message = redactString(String(progress.message), 1000);
+  return result;
+}
+
+function taskStages(stages) {
+  if (!Array.isArray(stages)) throw new ValidationError("stages must be an array");
+  return stages.map((stage) => {
+    if (!isPlainObject(stage)) throw new ValidationError("stage must be an object");
+    const id = required(stage.id, "stage.id");
+    const label = required(stage.label, "stage.label");
+    if (!["pending", "active", "complete", "failed"].includes(stage.state)) throw new ValidationError("stage.state is invalid");
+    const result = { id, label: redactString(label, 200), state: stage.state };
+    if (stage.percent !== undefined) {
+      if (!Number.isInteger(stage.percent) || stage.percent < 0 || stage.percent > 100) throw new ValidationError("stage.percent is invalid");
+      result.percent = stage.percent;
+    }
+    return result;
+  });
+}
+
+function workflowProjection(manifest) {
+  const source = isPlainObject(manifest?.projection) ? manifest.projection : manifest;
+  if (!isPlainObject(source)) return undefined;
+  const scenes = Array.isArray(source.scenes) ? source.scenes.filter(isPlainObject).map((scene) => ({
+    id: boundedRequired(scene.id, "scene.id", 128),
+    purpose: boundedRequired(scene.purpose, "scene.purpose", 100),
+    duration: boundedRequired(scene.duration, "scene.duration", 50),
+    visual: redactString(String(scene.visual ?? ""), 2000),
+    narration: redactString(String(scene.narration ?? ""), 2000)
+  })) : [];
+  const candidates = Array.isArray(source.candidates) ? source.candidates.filter(isPlainObject).map((candidate) => ({
+    id: boundedRequired(candidate.id, "candidate.id", 128),
+    name: redactString(String(candidate.name ?? ""), 200),
+    summary: redactString(String(candidate.summary ?? ""), 2000),
+    duration: redactString(String(candidate.duration ?? ""), 50),
+    mood: redactString(String(candidate.mood ?? ""), 100)
+  })) : [];
+  if (scenes.length === 0 && candidates.length === 0 && source.selectedCandidateId === undefined && source.selected_candidate_id === undefined && source.renderTaskId === undefined && source.render_task_id === undefined) return undefined;
+  return {
+    scenes,
+    candidates,
+    selectedCandidateId: optionalBoundedId(source.selectedCandidateId ?? source.selected_candidate_id, "selectedCandidateId"),
+    renderTaskId: optionalBoundedId(source.renderTaskId ?? source.render_task_id, "renderTaskId")
+  };
+}
+
+function boundedRequired(value, field, maxLength) {
+  const result = required(value, field);
+  if (result.length > maxLength) throw new ValidationError(`${field} is too long`);
+  return result;
+}
+
+function optionalBoundedId(value, field) {
+  return value === undefined || value === null ? null : boundedRequired(value, field, 128);
+}
+
+function captionLanguage(value) {
+  if (typeof value !== "string") return "zh-CN";
+  const language = value.trim().slice(0, 35);
+  return language.length >= 2 ? language : "zh-CN";
+}
+
+function syntheticObjectSigner({ assetId, purpose, index = null, expiresAt }) {
+  const suffix = index === null ? "" : `-${index}`;
+  return `https://objects.auto-cut.invalid/${purpose}/${encodeURIComponent(assetId)}${suffix}?expires=${encodeURIComponent(expiresAt)}`;
+}
+
+function mediaProjection(controlPlane, asset) {
+  if (asset.kind !== "video" || asset.status !== "ready") return undefined;
+  const source = isPlainObject(asset.metadata?.media) ? asset.metadata.media : asset.metadata ?? {};
+  const expiresAt = new Date(new Date(controlPlane.clock()).getTime() + 60 * 60 * 1000).toISOString();
+  const contentType = asset.contentType ?? (typeof source.contentType === "string" ? source.contentType : "video/mp4");
+  const width = Number.isInteger(source.width) && source.width > 0 ? source.width : 1080;
+  const height = Number.isInteger(source.height) && source.height > 0 ? source.height : 1920;
+  const durationValue = source.durationMs ?? source.duration_ms;
+  const durationMs = Number.isInteger(durationValue) && durationValue >= 0 ? durationValue : 1000;
+  const captions = Array.isArray(source.captions) ? source.captions.filter(isPlainObject).map((caption, index) => ({
+    url: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "captions", index, expiresAt }),
+    expiresAt,
+    language: captionLanguage(caption.language),
+    kind: ["subtitles", "captions", "descriptions"].includes(caption.kind) ? caption.kind : "subtitles",
+    label: typeof caption.label === "string" && caption.label.trim() ? caption.label.slice(0, 100) : "字幕"
+  })) : [];
+  return {
+    previewUrl: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "preview", expiresAt }),
+    expiresAt,
+    contentType,
+    dimensions: { width, height },
+    durationMs,
+    captions
+  };
+}
+
+function assetForApi(controlPlane, asset) {
+  const result = {
+    id: asset.id,
+    workspaceId: asset.workspaceId,
+    projectId: asset.projectId,
+    kind: asset.kind,
+    metadata: structuredClone(asset.metadata),
+    status: asset.status,
+    contentType: asset.contentType,
+    byteSize: asset.byteSize,
+    createdAt: asset.createdAt
+  };
+  if (["pending_upload", "uploading"].includes(asset.status)) {
+    const expiresAt = new Date(new Date(controlPlane.clock()).getTime() + 60 * 60 * 1000).toISOString();
+    result.upload = {
+      uploadId: asset.uploadId,
+      uploadUrl: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "upload", expiresAt }),
+      method: "PUT",
+      headers: { "Content-Type": asset.contentType ?? "application/octet-stream" },
+      expiresAt
+    };
+  }
+  const media = mediaProjection(controlPlane, asset);
+  if (media) result.media = media;
+  return result;
+}
+
 function projectTaskDetail(detail) {
   if (detail === null || detail === undefined) return null;
   if (typeof detail === "string") return { message: redactString(detail, 500) };
@@ -881,6 +1231,7 @@ function projectTaskDetail(detail) {
     else if (field === "message" && typeof value === "string") result.message = redactString(value, 500);
     else if (field === "retryable" && typeof value === "boolean") result.retryable = value;
     else if (["stage", "operation", "request_id"].includes(field) && typeof value === "string") result[field] = redactString(value, 500);
+    else if (field === "percent" && Number.isInteger(value) && value >= 0 && value <= 100) result.percent = value;
     else if (["attempt", "provider_status"].includes(field) && typeof value === "number" && Number.isFinite(value)) result[field] = value;
   }
   return Object.keys(result).length > 0 ? result : null;
@@ -934,13 +1285,22 @@ function projectRow(row) {
 }
 
 function revisionRow(row) {
-  return { id: row.id, workspaceId: row.workspace_id, projectId: row.project_id, version: row.version, manifest: row.manifest, createdAt: iso(row.created_at) };
+  return {
+    id: row.id, workspaceId: row.workspace_id, projectId: row.project_id, version: row.version,
+    manifest: row.manifest, projection: workflowProjection(row.manifest), createdAt: iso(row.created_at)
+  };
 }
 
 function assetRow(row) {
   return {
     id: row.id, workspaceId: row.workspace_id, projectId: row.project_id, kind: row.kind,
-    objectKey: row.object_key, uploadIntent: row.upload_intent, metadata: row.metadata, createdAt: iso(row.created_at)
+    objectKey: row.object_key, uploadIntent: row.upload_intent, metadata: row.metadata,
+    status: row.status ?? (row.upload_intent ? "pending_upload" : "ready"),
+    uploadId: row.upload_id ?? (row.upload_intent ? `upload_${row.id}` : null),
+    contentType: row.content_type ?? row.upload_intent?.contentType ?? row.upload_intent?.content_type ?? null,
+    byteSize: row.byte_size ?? row.upload_intent?.byteSize ?? row.upload_intent?.byte_size ?? null,
+    etag: row.etag ?? null,
+    createdAt: iso(row.created_at)
   };
 }
 
@@ -964,6 +1324,10 @@ function taskRow(row) {
     status: row.status,
     statusReference: row.status_reference,
     input: row.input,
+    progress: row.progress ?? null,
+    stages: row.stages ?? [],
+    mediaAssetId: row.media_asset_id ?? null,
+    previewAssetId: row.preview_asset_id ?? null,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at)
   };

@@ -122,3 +122,33 @@ test("audit listing preserves count and order beyond sanitizer collection limits
   assert.equal(probes.at(-1).metadata.message, "token=[REDACTED]");
   assert.doesNotMatch(JSON.stringify(probes), new RegExp(canary));
 });
+
+test("synthetic upload and preview URLs refresh after expiry", () => {
+  let now = "2026-07-19T00:00:00.000Z";
+  let sequence = 0;
+  const cp = new ControlPlane({ clock: () => now, idFactory: () => `refresh-${++sequence}` });
+  const owner = { userId: "owner" };
+  const workspace = cp.createWorkspace(owner, { name: "Refresh" });
+  const project = cp.createProject(owner, { workspaceId: workspace.id, name: "P" });
+  const pending = cp.createAsset(owner, {
+    workspaceId: workspace.id,
+    projectId: project.id,
+    kind: "video",
+    uploadIntent: { contentType: "video/mp4", byteSize: 1024 },
+    metadata: { media: { captions: [{ language: "x", label: "Synthetic" }] } },
+    idempotencyKey: "refresh-asset-0001"
+  });
+  assert.equal(cp.getAsset(owner, pending.id).upload.uploadUrl, pending.upload.uploadUrl);
+
+  now = "2026-07-19T02:00:00.000Z";
+  const refreshedUpload = cp.getAsset(owner, pending.id);
+  assert.notEqual(refreshedUpload.upload.uploadUrl, pending.upload.uploadUrl);
+  const completed = cp.completeAssetUpload(owner, workspace.id, pending.id, {
+    idempotencyKey: "refresh-complete-001"
+  });
+  assert.equal(completed.media.captions[0].language, "zh-CN");
+
+  now = "2026-07-19T04:00:00.000Z";
+  const refreshedPreview = cp.getAsset(owner, pending.id);
+  assert.notEqual(refreshedPreview.media.previewUrl, completed.media.previewUrl);
+});

@@ -44,7 +44,8 @@ test("migrations serialize startup and upgrade legacy task state", async () => {
     assert.deepEqual(ledger.rows.map((row) => row.name), [
       "001_control_plane.sql",
       "002_contract_reconciliation.sql",
-      "003_control_persistence.sql"
+      "003_control_persistence.sql",
+      "004_web_runtime_contract.sql"
     ]);
     await Promise.all([left.close(), right.close()]);
 
@@ -72,10 +73,24 @@ test("empty migration rollback scripts execute conditionally", async () => {
   await withDatabase(async (url) => {
     const adapter = new PostgresControlPlane({ connection: url });
     await adapter.start();
+    const down004 = await readFile(resolve(migrationsPath, "004_web_runtime_contract.down.sql"), "utf8");
     const down003 = await readFile(resolve(migrationsPath, "003_control_persistence.down.sql"), "utf8");
     const down002 = await readFile(resolve(migrationsPath, "002_contract_reconciliation.down.sql"), "utf8");
     const rollbackClient = await adapter.pool.connect();
     try {
+      await rollbackClient.query(down004);
+      const rolledBack004 = await rollbackClient.query(`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'assets'::regclass AND conname = 'assets_workspace_id_key'
+        ) AS workspace_asset_key,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'assets' AND column_name = 'status'
+        ) AS asset_status
+      `);
+      assert.equal(rolledBack004.rows[0].workspace_asset_key, false);
+      assert.equal(rolledBack004.rows[0].asset_status, false);
       await rollbackClient.query(down003);
     } finally {
       rollbackClient.release();
@@ -105,6 +120,7 @@ test("empty migration rollback scripts execute conditionally", async () => {
 
     const client = await restarted.pool.connect();
     try {
+      await client.query(down004);
       await client.query(down003);
       await client.query(down002);
     } finally {
@@ -158,6 +174,31 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
         signed_provider_url: `https://provider.invalid/${canary}`
       }
     });
+    const sourceAsset = await first.createAsset(owner, {
+      workspaceId: workspace.id,
+      projectId: primaryProject.id,
+      kind: "video",
+      uploadIntent: { contentType: "video/mp4", byteSize: 4096 },
+      metadata: {
+        media: {
+          width: 720,
+          height: 1280,
+          durationMs: 15_000,
+          captions: [{ language: "zh-CN", kind: "subtitles", label: "Synthetic" }]
+        }
+      },
+      idempotencyKey: "asset-upload-key-0001"
+    });
+    assert.equal(sourceAsset.status, "pending_upload");
+    assert.match(sourceAsset.upload.uploadUrl, /^https:\/\/objects\.auto-cut\.invalid\//);
+    const readyAsset = await first.completeAssetUpload(owner, workspace.id, sourceAsset.id, {
+      etag: "synthetic-etag",
+      idempotencyKey: "asset-complete-key-0001"
+    });
+    assert.equal(readyAsset.status, "ready");
+    assert.deepEqual(readyAsset.media.dimensions, { width: 720, height: 1280 });
+    assert.equal(readyAsset.media.captions[0].language, "zh-CN");
+    assert.equal((await first.listAssets(owner, workspace.id)).length, 1);
     const render = await first.createTask(owner, {
       workspaceId: workspace.id,
       projectId: primaryProject.id,
@@ -191,6 +232,15 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
     ]);
     assert.equal(terminalAttempts.filter((entry) => entry.status === "fulfilled").length, 1);
     assert.equal((await first.getTask(owner, render.id)).status, "succeeded");
+    await first.setTaskProjection(owner, render.id, {
+      progress: { stageId: "compose", percent: 100, message: "Complete" },
+      stages: [{ id: "compose", label: "Compose", state: "complete", percent: 100 }],
+      mediaAssetId: readyAsset.id,
+      previewAssetId: readyAsset.id
+    });
+    const projectedRender = await first.getTask(owner, render.id);
+    assert.deepEqual(projectedRender.progress, { stageId: "compose", percent: 100, message: "Complete" });
+    assert.equal(projectedRender.previewAssetId, readyAsset.id);
 
     const deadlineTask = await first.createTask(owner, {
       workspaceId: workspace.id,
@@ -207,6 +257,12 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
       leaseToken: deadlineLease.leaseToken, state: "succeeded"
     }));
     assert.equal((await first.getTask(owner, deadlineTask.id)).status, "expired");
+    const retriedDeadline = await first.retryTask(owner, workspace.id, deadlineTask.id, {
+      idempotencyKey: "deadline-retry-key-0001"
+    });
+    assert.equal(retriedDeadline.parentTaskId, deadlineTask.id);
+    assert.equal(retriedDeadline.attempt, 2);
+    assert.equal(retriedDeadline.retryCount, 1);
 
     const approval = await first.recordApproval(owner, {
       workspaceId: workspace.id,
@@ -342,6 +398,10 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
     });
     assert.equal(tasks.status, 200);
     assert.equal((await tasks.json()).items.some((item) => item.id === render.id), true);
+    const durableAssets = await fetch(`http://127.0.0.1:${address.port}/v1/workspaces/${workspace.id}/assets`, {
+      headers: { Authorization: "Bearer synthetic" }
+    });
+    assert.equal((await durableAssets.json()).items[0].media.preview_url.startsWith("https://objects.auto-cut.invalid/"), true);
     const download = await second.getExportDownload(owner, workspace.id, exported.id);
     assert.equal(download.downloadUrl, "https://objects.invalid/synthetic-export");
     assert.equal((await second.listAuditRecords(owner, workspace.id)).length > 0, true);
