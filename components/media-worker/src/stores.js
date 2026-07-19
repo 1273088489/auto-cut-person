@@ -68,6 +68,62 @@ export class InMemoryJobStore {
     return jobId ? this.get(jobId) : null;
   }
 
+  ensureDeadline(jobId, deadlineAt) {
+    const current = this.jobs.get(jobId);
+    if (!current) return null;
+    if (current.deadlineAt !== undefined) return clone(current);
+    return this.#write(current, { deadlineAt });
+  }
+
+  claimSubmission(jobId, { token, leaseMs }) {
+    const current = this.jobs.get(jobId);
+    const now = this.clock();
+    if (!current || current.state !== "queued" || current.providerReference ||
+        current.deadlineAt <= now ||
+        current.submissionLeaseToken && current.submissionLeasedUntil > now) return false;
+    this.#write(current, {
+      submissionLeaseToken: token,
+      submissionLeasedUntil: now + leaseMs
+    });
+    return true;
+  }
+
+  renewSubmission(jobId, token, leaseMs) {
+    const current = this.jobs.get(jobId);
+    const now = this.clock();
+    if (!current || current.submissionLeaseToken !== token ||
+        current.submissionLeasedUntil <= now || current.deadlineAt <= now) return false;
+    this.#write(current, {
+      submissionLeasedUntil: Math.min(current.deadlineAt, now + leaseMs)
+    });
+    return true;
+  }
+
+  releaseSubmission(jobId, token) {
+    const current = this.jobs.get(jobId);
+    if (!current || current.submissionLeaseToken !== token) return false;
+    this.#write(current, { submissionLeaseToken: null, submissionLeasedUntil: null });
+    return true;
+  }
+
+  failSubmission(jobId, token, changes) {
+    const current = this.jobs.get(jobId);
+    const now = this.clock();
+    if (!current || current.state !== "queued" || current.submissionLeaseToken !== token ||
+        current.submissionLeasedUntil <= now || current.deadlineAt <= now) {
+      return { updated: false, job: current ? clone(current) : null };
+    }
+    return {
+      updated: true,
+      job: this.#write(current, {
+        ...changes,
+        state: "failed",
+        submissionLeaseToken: null,
+        submissionLeasedUntil: null
+      })
+    };
+  }
+
   update(jobId, changes) {
     const current = this.jobs.get(jobId);
     if (!current) return null;
@@ -91,7 +147,7 @@ export class InMemoryJobStore {
     return { updated: true, job: this.#write(current, changes) };
   }
 
-  attachProviderReference(jobId, providerReference) {
+  attachProviderReference(jobId, providerReference, { submissionToken = null } = {}) {
     const current = this.jobs.get(jobId);
     if (!current) return { updated: false, job: null };
     if (current.providerReference) {
@@ -102,6 +158,10 @@ export class InMemoryJobStore {
     if (typeof externalJobId !== "string" || externalJobId === "") {
       throw new TypeError("providerReference.externalJobId is required");
     }
+    if (submissionToken !== null && (
+      current.submissionLeaseToken !== submissionToken ||
+      current.submissionLeasedUntil <= this.clock()
+    )) return { updated: false, conflict: false, job: clone(current) };
     const existingJobId = this.externalJobs.get(externalJobId);
     if (existingJobId && existingJobId !== jobId) {
       return { updated: false, conflict: true, job: clone(current) };
@@ -110,7 +170,12 @@ export class InMemoryJobStore {
     return {
       updated: true,
       conflict: false,
-      job: this.#write(current, { providerReference: clone(providerReference), external_job_id: externalJobId })
+      job: this.#write(current, {
+        providerReference: clone(providerReference),
+        external_job_id: externalJobId,
+        submissionLeaseToken: null,
+        submissionLeasedUntil: null
+      })
     };
   }
 
@@ -150,6 +215,8 @@ export class InMemoryJobStore {
       providerReference,
       persistedOutput,
       deadlineAt,
+      submissionLeaseToken,
+      submissionLeasedUntil,
       resultLeaseToken,
       resultLeasedUntil,
       version,

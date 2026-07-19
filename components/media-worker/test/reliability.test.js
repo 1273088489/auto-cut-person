@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DurableQueueRuntime,
   InMemoryJobQueue,
   InMemoryJobStore,
   InMemoryPrivateObjectStore,
@@ -116,6 +117,34 @@ test("concurrent idempotent submit calls invoke the provider once", async () => 
   assert.equal(second.job_id, submitted.job_id);
 });
 
+test("retryable Provider response loss keeps submission recoverable with one external effect", async () => {
+  const externalEffects = new Map();
+  let attempts = 0;
+  const reference = { externalJobId: "task-response-loss", taskId: "task-response-loss", videoId: "video-response-loss" };
+  const provider = providerStub({
+    async submit(input) {
+      attempts += 1;
+      if (!externalEffects.has(input.idempotency_key)) externalEffects.set(input.idempotency_key, reference);
+      if (attempts === 1) {
+        const error = new Error("synthetic response timeout");
+        error.statusCode = 503;
+        throw error;
+      }
+      return externalEffects.get(input.idempotency_key);
+    }
+  });
+  const worker = makeWorker({ provider });
+  await assert.rejects(() => worker.submit(request), { code: "PROVIDER_UNAVAILABLE", retryable: true });
+  const pending = [...worker.jobs.jobs.values()][0];
+  assert.equal(pending.state, "queued");
+  assert.equal(pending.providerReference, undefined);
+  const recovered = await worker.submit(request);
+  assert.equal(recovered.state, "queued");
+  assert.equal(recovered.external_job_id, reference.externalJobId);
+  assert.equal(attempts, 2);
+  assert.equal(externalEffects.size, 1);
+});
+
 test("idempotency keys are workspace scoped across provider operations", () => {
   const jobs = new InMemoryJobStore({ idFactory: () => "job-id" });
   jobs.createOrGet(request);
@@ -126,7 +155,10 @@ test("idempotency keys are workspace scoped across provider operations", () => {
 });
 
 test("webhook verification result is persistently deduplicated before processing", async () => {
-  const event = { eventId: "event-1", externalJobId: "task-1", videoId: "video-1", state: "in_progress" };
+  const event = {
+    eventId: "event-1", externalJobId: "task-1", videoId: "video-1", state: "in_progress",
+    raw: { token: "must-not-persist" }, result_url: "https://provider.invalid/signed"
+  };
   const worker = makeWorker({ provider: providerStub({ verifyWebhook: async () => event }) });
   await worker.submit(request);
   const first = await worker.handleWebhook(Buffer.from("{}"), {});
@@ -134,6 +166,45 @@ test("webhook verification result is persistently deduplicated before processing
   assert.deepEqual(first, { accepted: true, duplicate: false, messageId: first.messageId });
   assert.deepEqual(duplicate, { accepted: false, duplicate: true });
   assert.equal(worker.queue.messages.size, 1);
+  const [persisted] = worker.queue.messages.values();
+  assert.equal(Object.hasOwn(persisted.payload, "raw"), false);
+  assert.equal(Object.hasOwn(persisted.payload, "result_url"), false);
+});
+
+test("a CAS loser is retried and cannot mark the inbox processed", async () => {
+  const event = { eventId: "event-cas", externalJobId: "task-1", videoId: "video-1", state: "in_progress" };
+  const worker = makeWorker({
+    provider: providerStub({ verifyWebhook: async () => event }),
+    queueOptions: { backoff: { initialMs: 1, maxMs: 1, jitter: 0 } }
+  });
+  await worker.submit(request);
+  await worker.handleWebhook(Buffer.from("{}"), {});
+  const original = worker.jobs.compareAndSet.bind(worker.jobs);
+  worker.jobs.compareAndSet = (jobId, input) => {
+    if (input.changes.state === "in_progress") {
+      return { updated: false, job: worker.jobs.get(jobId) };
+    }
+    return original(jobId, input);
+  };
+  const result = await worker.processNextWebhook({ owner: "worker-cas", leaseMs: 100 });
+  assert.equal(result.retryScheduled, true);
+  assert.equal(worker.webhookInbox.get(event.eventId).state, "accepted");
+  assert.equal([...worker.queue.messages.values()][0].state, "available");
+});
+
+test("cancel and poll states fail closed unless they are normalized", async () => {
+  const cancelling = makeWorker({ provider: providerStub({ cancel: async () => ({ state: "processing_elsewhere" }) }) });
+  const cancelJob = await cancelling.submit(request);
+  await assert.rejects(() => cancelling.cancel(cancelJob.job_id), { code: "OUTPUT_VALIDATION_FAILED" });
+
+  const polling = makeWorker({
+    provider: providerStub({ status: async () => ({ state: "mystery" }) }),
+    poll: { maxAttempts: 1 }
+  });
+  const pollJob = await polling.submit({ ...request, idempotency_key: "unknown-state-key" });
+  const result = await polling.run(pollJob.job_id);
+  assert.equal(result.state, "failed");
+  assert.equal(result.error.code, "OUTPUT_VALIDATION_FAILED");
 });
 
 test("retryable output download is backed off and then persisted exactly once", async () => {
@@ -173,6 +244,50 @@ test("retryable output download is backed off and then persisted exactly once", 
   assert.equal(completed.job.state, "succeeded");
   assert.equal(worker.objectStore.objects.size, 1);
   assert.equal(worker.webhookInbox.get("event-complete").state, "processed");
+});
+
+test("webhook result persistence abort defers before acknowledgement and keeps inbox recoverable", async () => {
+  let resultStarted;
+  const activeResult = new Promise((resolve) => { resultStarted = resolve; });
+  const event = {
+    eventId: "event-shutdown-result",
+    externalJobId: "task-1",
+    videoId: "video-1",
+    state: "succeeded"
+  };
+  const worker = makeWorker({
+    provider: providerStub({
+      verifyWebhook: async () => event,
+      async result(_reference, { signal } = {}) {
+        resultStarted();
+        return await new Promise((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("shutdown")), { once: true });
+        });
+      }
+    })
+  });
+  const job = await worker.submit(request);
+  await worker.handleWebhook(Buffer.from("{}"), {});
+  const runtime = new DurableQueueRuntime({
+    queue: worker.queue,
+    owner: "webhook-shutdown-worker",
+    leaseMs: 100,
+    renewEveryMs: 20,
+    idleMs: 1,
+    shutdownTimeoutMs: 100,
+    handler: async (message, context) => {
+      await worker.processWebhookMessage(message, context);
+      return { settled: true };
+    }
+  });
+  runtime.start();
+  await activeResult;
+  await runtime.stop();
+  const [message] = worker.queue.messages.values();
+  assert.equal(message.state, "available");
+  assert.equal(message.attempt, 0);
+  assert.equal(worker.webhookInbox.get(event.eventId).state, "accepted");
+  assert.equal(worker.jobs.publicJob(job.job_id).state, "in_progress");
 });
 
 test("empty or mismatched downloads cannot become successful assets", async () => {
@@ -380,7 +495,7 @@ test("a late cancel response cannot overwrite a concurrently completed job", asy
   });
   const job = await worker.submit(request);
   const cancelling = worker.cancel(job.job_id);
-  await Promise.resolve();
+  while (!resolveCancel) await Promise.resolve();
   const internal = worker.jobs.get(job.job_id);
   const running = worker.jobs.compareAndSet(job.job_id, {
     expectedStates: ["queued"], expectedVersion: internal.version, changes: { state: "in_progress" }
