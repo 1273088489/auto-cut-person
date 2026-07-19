@@ -152,3 +152,119 @@ test("synthetic upload and preview URLs refresh after expiry", () => {
   const refreshedPreview = cp.getAsset(owner, pending.id);
   assert.notEqual(refreshedPreview.media.previewUrl, completed.media.previewUrl);
 });
+
+test("new revisions atomically invalidate prior render approvals and exports", () => {
+  const { cp, owner, workspace } = setup();
+  cp.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: "reviewer", role: "admin" });
+  const reviewer = { userId: "reviewer" };
+  const project = cp.createProject(owner, { workspaceId: workspace.id, name: "Revision gate" });
+  const firstRevision = cp.createRevision(owner, {
+    workspaceId: workspace.id, projectId: project.id, expectedVersion: 1,
+    manifest: { selected_candidate_id: "candidate-a" }, idempotencyKey: "revision-gate-1"
+  });
+  const render = cp.createTask(owner, {
+    workspaceId: workspace.id, projectId: project.id, revisionId: firstRevision.id,
+    type: "render", idempotencyKey: "revision-render-1"
+  });
+  cp.updateTaskStatus(owner, render.id, "in_progress");
+  cp.updateTaskStatus(owner, render.id, "succeeded");
+  const approval = cp.recordApproval(reviewer, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, renderTaskId: render.id,
+    decision: "approved", idempotencyKey: "revision-approval-1"
+  });
+  assert.equal(approval.decidedBySubjectId, reviewer.userId);
+  assert.throws(() => cp.recordApproval(reviewer, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, renderTaskId: render.id,
+    decision: "rejected", idempotencyKey: "revision-approval-2"
+  }), ConflictError);
+  const exported = cp.createExport(owner, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, renderTaskId: render.id,
+    approvalId: approval.id, idempotencyKey: "revision-export-1"
+  });
+  cp.setExportDownload(owner, exported.id, {
+    downloadUrl: "https://objects.invalid/revision-export", expiresAt: "2030-01-01T00:00:00.000Z"
+  });
+
+  const otherProject = cp.createProject(owner, { workspaceId: workspace.id, name: "Unrelated project" });
+  const otherRevision = cp.createRevision(owner, {
+    workspaceId: workspace.id, projectId: otherProject.id, manifest: {}, idempotencyKey: "other-revision"
+  });
+  const otherRender = cp.createTask(owner, {
+    workspaceId: workspace.id, revisionId: otherRevision.id, type: "render", idempotencyKey: "other-render"
+  });
+  cp.updateTaskStatus(owner, otherRender.id, "in_progress");
+  cp.updateTaskStatus(owner, otherRender.id, "succeeded");
+  const otherApproval = cp.recordApproval(reviewer, {
+    workspaceId: workspace.id, revisionId: otherRevision.id, renderTaskId: otherRender.id,
+    idempotencyKey: "other-approval"
+  });
+  const otherExport = cp.createExport(owner, {
+    workspaceId: workspace.id, revisionId: otherRevision.id, renderTaskId: otherRender.id,
+    approvalId: otherApproval.id, idempotencyKey: "other-export"
+  });
+
+  const secondRevision = cp.createRevision(owner, {
+    workspaceId: workspace.id, projectId: project.id, expectedVersion: 2,
+    manifest: { selected_candidate_id: "candidate-b" }, idempotencyKey: "revision-gate-2"
+  });
+  assert.equal(cp.getTask(owner, render.id).status, "expired");
+  assert.equal(cp.getTask(owner, render.id).previewAssetId, null);
+  assert.equal(cp.getApproval(owner, workspace.id, approval.id).state, "revoked");
+  assert.equal(cp.getExport(owner, workspace.id, exported.id).state, "expired");
+  assert.equal(cp.getTask(owner, otherRender.id).status, "succeeded");
+  assert.equal(cp.getApproval(owner, workspace.id, otherApproval.id).state, "approved");
+  assert.equal(cp.getExport(owner, workspace.id, otherExport.id).state, "queued");
+  assert.throws(() => cp.recordApproval(reviewer, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, renderTaskId: render.id,
+    decision: "approved", idempotencyKey: "revision-approval-1"
+  }), ConflictError);
+  assert.throws(() => cp.createExport(owner, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, renderTaskId: render.id,
+    approvalId: approval.id, idempotencyKey: "revision-export-1"
+  }), ConflictError);
+  assert.throws(() => cp.createTask(owner, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, type: "render", idempotencyKey: "stale-render"
+  }), ConflictError);
+  assert.throws(() => cp.createExport(owner, {
+    workspaceId: workspace.id, revisionId: firstRevision.id, renderTaskId: render.id,
+    approvalId: approval.id, idempotencyKey: "stale-export"
+  }), ConflictError);
+  assert.equal(secondRevision.version, 2);
+  const actions = cp.listAuditRecords(owner, workspace.id).map((record) => record.action);
+  for (const action of ["task.expired", "approval.revoked", "export.expired"]) assert.ok(actions.includes(action));
+});
+
+test("export gate rejects rejected decisions and demoted approvers", () => {
+  const { cp, owner, workspace } = setup();
+  cp.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: "reviewer", role: "admin" });
+  const reviewer = { userId: "reviewer" };
+  const project = cp.createProject(owner, { workspaceId: workspace.id, name: "Approval subject" });
+  const revision = cp.createRevision(owner, {
+    workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "subject-revision"
+  });
+  const render = cp.createTask(owner, {
+    workspaceId: workspace.id, revisionId: revision.id, type: "render", idempotencyKey: "subject-render"
+  });
+  cp.updateTaskStatus(owner, render.id, "in_progress");
+  cp.updateTaskStatus(owner, render.id, "succeeded");
+  const rejected = cp.recordApproval(reviewer, {
+    workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+    decision: "rejected", idempotencyKey: "subject-rejected"
+  });
+  assert.throws(() => cp.createExport(owner, {
+    workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+    approvalId: rejected.id, idempotencyKey: "subject-rejected-export"
+  }), ConflictError);
+
+  rejected.state = "revoked";
+  cp.approvals.get(rejected.id).state = "revoked";
+  const approved = cp.recordApproval(reviewer, {
+    workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+    decision: "approved", idempotencyKey: "subject-approved"
+  });
+  cp.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: reviewer.userId, role: "member" });
+  assert.throws(() => cp.createExport(owner, {
+    workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+    approvalId: approved.id, idempotencyKey: "subject-demoted-export"
+  }), ConflictError);
+});

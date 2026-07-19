@@ -1,0 +1,9 @@
+{
+  "id": "approval-synthetic",
+  "workspace_id": "workspace-synthetic",
+  "revision_id": "revision-synthetic",
+  "render_task_id": "task-synthetic",
+  "state": "rejected",
+  "decided_by_subject_id": "subject-synthetic",
+  "created_at": "2026-07-19T00:00:00.000Z"
+}

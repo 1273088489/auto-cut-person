@@ -237,7 +237,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '409': { $ref: '#/components/responses/TaskCreateConflict' }
         '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/tasks/{taskId}/cancel:
     post:
@@ -288,9 +288,10 @@ paths:
       operationId: recordApproval
       tags: [approval]
       security: [{ bearerAuth: [] }]
+      x-authorized-subject-types: [user]
       x-authorized-roles: [owner, admin]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id], properties: { revision_id: { type: string }, render_task_id: { type: string } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [revision_id, render_task_id], properties: { revision_id: { type: string }, render_task_id: { type: string }, decision: { type: string, enum: [approved, rejected], default: approved } } } } } }
       responses:
         '201': { description: Approval recorded, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Approval' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -396,6 +397,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/ExportDownloadConflict' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/DependencyUnavailable' }
 components:
@@ -416,10 +418,12 @@ components:
     IdempotencyConflict: { description: Idempotency key fingerprint conflict, x-error-codes: [IDEMPOTENCY_CONFLICT], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     RevisionConflict: { description: Idempotency key fingerprint conflict or revision/version precondition failure, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     AssetUploadConflict: { description: Idempotency key fingerprint conflict or upload lifecycle transition is invalid, x-error-codes: [IDEMPOTENCY_CONFLICT, INVALID_STATE_TRANSITION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    ApprovalConflict: { description: Idempotency key fingerprint conflict or stale revision/render association, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    ApprovalConflict: { description: Idempotency key fingerprint conflict, stale revision/render association, or duplicate decision, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION, INVALID_STATE_TRANSITION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     ExportConflict: { description: Idempotency key fingerprint conflict or missing exact revision/render approval, x-error-codes: [IDEMPOTENCY_CONFLICT, APPROVAL_REQUIRED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    ExportDownloadConflict: { description: The export no longer has an approved current revision/render association, x-error-codes: [APPROVAL_REQUIRED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    TaskCreateConflict: { description: Idempotency key fingerprint conflict or stale render revision, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     TaskNotCancellable: { description: Task is terminal, x-error-codes: [TASK_NOT_CANCELLABLE], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
-    TaskRetryConflict: { description: Idempotency key fingerprint conflict or task is not in a retryable terminal state, x-error-codes: [IDEMPOTENCY_CONFLICT, INVALID_STATE_TRANSITION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    TaskRetryConflict: { description: Idempotency key fingerprint conflict, stale revision, or task is not in a retryable terminal state, x-error-codes: [IDEMPOTENCY_CONFLICT, INVALID_STATE_TRANSITION, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     DependencyUnavailable: { description: Required dependency is unavailable, x-error-codes: [DEPENDENCY_UNAVAILABLE], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     InternalError: { description: Unexpected component failure, x-error-codes: [INTERNAL_ERROR], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
   securitySchemes:

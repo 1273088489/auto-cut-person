@@ -79,6 +79,16 @@ retry lineage, while approval/export reload operations use the existing durable
 tables. Signed upload, preview, caption and export URLs remain deterministic
 synthetic HTTPS URLs under `.invalid`; no object store or Provider is called.
 
+Migration `005_revision_approval_gate.sql` persists the human decision subject,
+adds rejected decisions, and enforces one active decision for each exact
+revision/render pair. Creating a revision serializes on the project row and, in
+the same transaction, expires older renders and exports, revokes older approval
+decisions, removes stale preview/download projections, and appends audit
+records. Approval, export creation, export completion, and export download all
+recheck the current project revision, exact succeeded render, approved decision,
+and the approver's current owner/admin membership. Idempotency replay cannot
+resurrect an invalidated approval or export.
+
 The PostgreSQL adapter stores workspace/project/revision/asset/task/approval,
 export, idempotency pointer, usage, and audit facts. Business writes, their
 audit entry, and the idempotency pointer commit in one transaction. Internal

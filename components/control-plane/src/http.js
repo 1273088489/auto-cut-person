@@ -410,15 +410,17 @@ async function dispatch(context) {
   }
   if (approvals && method === "POST") {
     const workspaceId = validateId(approvals.workspaceId, "workspaceId");
+    requireSubjectType(principal, "user");
     await authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
     const idempotencyKey = idempotencyHeader(request);
     const body = await readJson(request, context.bodyLimitBytes);
-    validateObject(body, ["revision_id", "render_task_id"], ["revision_id", "render_task_id"]);
+    validateObject(body, ["revision_id", "render_task_id", "decision"], ["revision_id", "render_task_id"]);
     rejectIdentityBody(body);
     const approval = await context.controlPlane.recordApproval(actor, {
       workspaceId,
       revisionId: validateId(body.revision_id, "revision_id"),
       renderTaskId: validateId(body.render_task_id, "render_task_id"),
+      decision: body.decision === undefined ? "approved" : validateEnum(body.decision, "decision", ["approved", "rejected"]),
       idempotencyKey
     });
     return sendJson(response, 201, approvalDto(approval));
@@ -863,14 +865,15 @@ function taskDto(value) {
 }
 
 function approvalDto(value) {
-  return {
+  return compact({
     id: value.id,
     workspace_id: value.workspaceId,
     revision_id: value.revisionId,
     render_task_id: value.renderTaskId,
     state: value.state,
+    decided_by_subject_id: value.decidedBySubjectId,
     created_at: value.createdAt
-  };
+  });
 }
 
 function exportDto(value) {

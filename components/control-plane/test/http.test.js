@@ -16,6 +16,7 @@ async function fixture(t) {
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "member", role: "member" });
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "viewer", role: "viewer" });
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "worker-service", role: "worker" });
+  controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "service-admin", role: "admin" });
   const secondary = controlPlane.createWorkspace(OWNER, { name: "Secondary" });
 
   const principals = new Map([
@@ -25,6 +26,7 @@ async function fixture(t) {
     ["viewer-token", principal("viewer", [membership(workspace.id, "viewer")])],
     ["stale-owner-token", principal("viewer", [membership(workspace.id, "owner")])],
     ["worker-token", principal("worker-service", [membership(workspace.id, "worker")], "service")],
+    ["service-admin-token", principal("service-admin", [membership(workspace.id, "admin")], "service")],
     ["service-token", principal("service", [], "service")],
     ["outsider-token", principal("outsider", [])],
     ["ghost-token", principal("ghost", [membership("ws_ghost", "owner")])]
@@ -377,6 +379,12 @@ test("versioned workflow projects contract DTOs and enforces revision, approval,
 
   controlPlane.updateTaskStatus(OWNER, renderTask.body.id, "in_progress", { source: "synthetic-worker" });
   controlPlane.updateTaskStatus(OWNER, renderTask.body.id, "succeeded", { source: "synthetic-worker" });
+  const serviceApproval = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/approvals`, {
+    method: "POST", token: "service-admin-token", idempotencyKey: "service-approval-1",
+    body: { revision_id: revision.body.id, render_task_id: renderTask.body.id }
+  });
+  assert.equal(serviceApproval.status, 403);
+  assert.equal(serviceApproval.body.error.code, "PERMISSION_DENIED");
   const terminalCancel = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks/${renderTask.body.id}/cancel`, {
     method: "POST", token: "admin-token"
   });
@@ -460,10 +468,33 @@ test("versioned workflow projects contract DTOs and enforces revision, approval,
   assert.equal(download.status, 200);
   assert.equal(download.body.download_url, "https://objects.auto-cut.invalid/synthetic-export.mp4");
 
+  const nextRevision = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.body.id}/revisions`, {
+    method: "POST", token: "member-token", idempotencyKey: "revision-create-2", headers: { "If-Match": '"2"' },
+    body: { manifest: { selected_candidate_id: "candidate-next" } }
+  });
+  assert.equal(nextRevision.status, 201);
+  assert.equal(nextRevision.body.version, 2);
+  const staleRender = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks/${renderTask.body.id}`, { token: "viewer-token" });
+  assert.equal(staleRender.body.state, "expired");
+  assert.equal(staleRender.body.preview_asset_id, undefined);
+  const revokedApproval = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/approvals/${approval.body.id}`, { token: "viewer-token" });
+  assert.equal(revokedApproval.body.state, "revoked");
+  const expiredExport = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports/${exportRecord.body.id}`, { token: "viewer-token" });
+  assert.equal(expiredExport.body.state, "expired");
+  const staleDownload = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports/${exportRecord.body.id}/download`, { token: "viewer-token" });
+  assert.equal(staleDownload.status, 409);
+  assert.equal(staleDownload.body.error.code, "APPROVAL_REQUIRED");
+  const staleExport = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/exports`, {
+    method: "POST", token: "member-token", idempotencyKey: "stale-export-after-revision",
+    body: { revision_id: revision.body.id, render_task_id: renderTask.body.id, approval_id: approval.body.id }
+  });
+  assert.equal(staleExport.status, 409);
+  assert.equal(staleExport.body.error.code, "APPROVAL_REQUIRED");
+
   const projects = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects`, { token: "viewer-token" });
   const revisions = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.body.id}/revisions`, { token: "viewer-token" });
   const tasks = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/tasks`, { token: "viewer-token" });
-  assert.deepEqual([projects.body.items.length, revisions.body.items.length, tasks.body.items.length], [1, 1, 3]);
+  assert.deepEqual([projects.body.items.length, revisions.body.items.length, tasks.body.items.length], [1, 2, 3]);
   assert.deepEqual([projects.body.next_cursor, revisions.body.next_cursor, tasks.body.next_cursor], [null, null, null]);
   const projectedTask = tasks.body.items.find((item) => item.id === otherRender.body.id);
   assert.deepEqual(projectedTask.result, { asset_id: asset.body.id, message: "token=[REDACTED]" });

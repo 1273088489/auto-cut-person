@@ -155,6 +155,11 @@ export class PostgresControlPlane {
 
     try {
       return await this._transaction(async (client) => {
+        const idempotencyLockKey = JSON.stringify([tenantScope, operationScope, normalizedKey]);
+        await client.query(
+          "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
+          [idempotencyLockKey]
+        );
         const existing = await readReceipt(client);
         if (existing.rowCount === 1) {
           if (existing.rows[0].request_fingerprint !== fingerprint) throw new IdempotencyConflictError();
@@ -325,8 +330,57 @@ export class PostgresControlPlane {
       await client.query("UPDATE projects SET version = version + 1 WHERE workspace_id = $1 AND id = $2", [workspace, project]);
       const revision = revisionRow(result.rows[0]);
       await this._record(client, actor, workspace, "revision.created", "revision", revision.id, { projectId: project, version: revision.version });
+      await this._invalidateRevisionArtifacts(client, actor, workspace, project, revision.id);
       return revision;
     });
+  }
+
+  async _invalidateRevisionArtifacts(client, actor, workspaceId, projectId, currentRevisionId) {
+    const staleTasks = await client.query(`
+      UPDATE tasks t
+      SET status = 'expired',
+          status_reference = jsonb_build_object(
+            'state', 'expired', 'source', 'control-plane',
+            'detail', jsonb_build_object('code', 'STALE_REVISION', 'message', 'Render invalidated by a newer revision', 'retryable', false),
+            'updatedAt', now()
+          ),
+          media_asset_id = NULL, preview_asset_id = NULL,
+          lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+      FROM revisions r
+      WHERE t.workspace_id = $1 AND t.project_id = $2 AND t.revision_id = r.id
+        AND r.workspace_id = $1 AND r.project_id = $2 AND r.id <> $3
+        AND t.type = 'render' AND t.status IN ('queued', 'in_progress', 'succeeded')
+      RETURNING t.id, t.revision_id
+    `, [workspaceId, projectId, currentRevisionId]);
+    for (const row of staleTasks.rows) {
+      await this._record(client, actor, workspaceId, "task.expired", "task", row.id, { reason: "stale_revision", revisionId: row.revision_id });
+    }
+
+    const staleApprovals = await client.query(`
+      UPDATE approvals a
+      SET state = 'revoked'
+      FROM revisions r
+      WHERE a.workspace_id = $1 AND a.revision_id = r.id
+        AND r.workspace_id = $1 AND r.project_id = $2 AND r.id <> $3
+        AND a.state IN ('approved', 'rejected')
+      RETURNING a.id, a.revision_id
+    `, [workspaceId, projectId, currentRevisionId]);
+    for (const row of staleApprovals.rows) {
+      await this._record(client, actor, workspaceId, "approval.revoked", "approval", row.id, { reason: "stale_revision", revisionId: row.revision_id });
+    }
+
+    const staleExports = await client.query(`
+      UPDATE exports e
+      SET state = 'expired', download_url = NULL, download_url_expires_at = NULL, updated_at = now()
+      FROM revisions r
+      WHERE e.workspace_id = $1 AND e.revision_id = r.id
+        AND r.workspace_id = $1 AND r.project_id = $2 AND r.id <> $3
+        AND e.state <> 'expired'
+      RETURNING e.id, e.revision_id
+    `, [workspaceId, projectId, currentRevisionId]);
+    for (const row of staleExports.rows) {
+      await this._record(client, actor, workspaceId, "export.expired", "export", row.id, { reason: "stale_revision", revisionId: row.revision_id });
+    }
   }
 
   async listRevisions(actor, workspaceId, projectId) {
@@ -503,6 +557,16 @@ export class PostgresControlPlane {
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1) throw new ValidationError("timeoutSeconds must be a positive integer");
     if (!Number.isInteger(maxRetries) || maxRetries < 0) throw new ValidationError("maxRetries must be a non-negative integer");
     const safeInput = projectPersistableData(input);
+    await this._workspace(this.pool, actor, workspace);
+    if (type === "render" && revisionId !== null) {
+      const current = await this.pool.query(`
+        SELECT p.version = r.version + 1 AS current
+        FROM revisions r JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+        WHERE r.workspace_id = $1 AND r.id = $2
+      `, [workspace, required(revisionId, "revisionId")]);
+      if (current.rowCount === 0) throw new ResourceNotFoundError();
+      if (!current.rows[0].current) throw new StaleRevisionError();
+    }
     return this._idempotent({
       tenantScope: workspace, workspaceId: workspace, operationScope: "task.create", key,
       input: { projectId, revisionId, templateId, type, timeoutSeconds, maxRetries, input: safeInput }, resourceType: "task"
@@ -513,9 +577,13 @@ export class PostgresControlPlane {
       if (templateId !== null) templateId = required(templateId, "templateId");
       if (revisionId !== null) {
         const revision = await client.query(`
-          SELECT project_id FROM revisions WHERE workspace_id = $1 AND id = $2
+          SELECT r.project_id, r.version, p.version AS project_version
+          FROM revisions r JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+          WHERE r.workspace_id = $1 AND r.id = $2
+          FOR UPDATE OF p
         `, [workspace, revisionId]);
         if (revision.rowCount === 0 || (projectId && projectId !== revision.rows[0].project_id)) throw new ResourceNotFoundError();
+        if (type === "render" && Number(revision.rows[0].project_version) !== Number(revision.rows[0].version) + 1) throw new StaleRevisionError();
         projectId ??= revision.rows[0].project_id;
       } else if (projectId !== null) {
         const project = await client.query("SELECT 1 FROM projects WHERE workspace_id = $1 AND id = $2", [workspace, projectId]);
@@ -572,6 +640,13 @@ export class PostgresControlPlane {
       if (selected.rowCount === 0) throw new ResourceNotFoundError();
       const workspace = selected.rows[0].workspace_id;
       await this._workspace(client, actor, workspace, true);
+      if (selected.rows[0].type === "render" && selected.rows[0].revision_id !== null) {
+        const current = await client.query(`
+          SELECT 1 FROM revisions r JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+          WHERE r.workspace_id = $1 AND r.id = $2 AND p.version = r.version + 1
+        `, [workspace, selected.rows[0].revision_id]);
+        if (current.rowCount === 0) throw new StaleRevisionError();
+      }
       for (const assetId of [mediaAssetId, previewAssetId]) {
         if (assetId === null) continue;
         const asset = await client.query(
@@ -595,11 +670,37 @@ export class PostgresControlPlane {
     const workspace = required(workspaceId, "workspaceId");
     const id = required(taskId, "taskId");
     const key = required(idempotencyKey, "idempotencyKey");
+    await this._workspace(this.pool, actor, workspace);
+    const existingTask = await this.pool.query(`
+      SELECT t.type, t.revision_id, r.version AS revision_version, p.version AS project_version
+      FROM tasks t
+      LEFT JOIN revisions r ON r.workspace_id = t.workspace_id AND r.id = t.revision_id
+      LEFT JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+      WHERE t.workspace_id = $1 AND t.id = $2
+    `, [workspace, id]);
+    if (existingTask.rowCount === 0) throw new ResourceNotFoundError();
+    if (existingTask.rows[0].type === "render" && existingTask.rows[0].revision_id !== null &&
+        Number(existingTask.rows[0].project_version) !== Number(existingTask.rows[0].revision_version) + 1) {
+      throw new StaleRevisionError();
+    }
     return this._idempotent({
       tenantScope: workspace, workspaceId: workspace, operationScope: `task.retry:${id}`, key,
       input: { taskId: id }, resourceType: "task"
     }, async (client) => {
       await this._workspace(client, actor, workspace);
+      const snapshot = await client.query(
+        "SELECT type, revision_id FROM tasks WHERE workspace_id = $1 AND id = $2",
+        [workspace, id]
+      );
+      if (snapshot.rowCount === 0) throw new ResourceNotFoundError();
+      if (snapshot.rows[0].type === "render" && snapshot.rows[0].revision_id !== null) {
+        const current = await client.query(`
+          SELECT 1 FROM revisions r JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+          WHERE r.workspace_id = $1 AND r.id = $2 AND p.version = r.version + 1
+          FOR UPDATE OF p
+        `, [workspace, snapshot.rows[0].revision_id]);
+        if (current.rowCount === 0) throw new StaleRevisionError();
+      }
       const selected = await client.query(
         "SELECT * FROM tasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
         [workspace, id]
@@ -873,28 +974,47 @@ export class PostgresControlPlane {
     return result.rowCount;
   }
 
-  async recordApproval(actor, { workspaceId, revisionId, renderTaskId, idempotencyKey } = {}) {
+  async recordApproval(actor, { workspaceId, revisionId, renderTaskId, decision = "approved", idempotencyKey } = {}) {
     const workspace = required(workspaceId, "workspaceId");
     const revision = required(revisionId, "revisionId");
     const renderTask = required(renderTaskId, "renderTaskId");
+    if (!["approved", "rejected"].includes(decision)) throw new ValidationError("decision is invalid");
+    const { principal } = await this._workspace(this.pool, actor, workspace, true);
+    const current = await this.pool.query(`
+      SELECT 1 FROM revisions r JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+      JOIN tasks t ON t.workspace_id = r.workspace_id AND t.revision_id = r.id
+      WHERE r.workspace_id = $1 AND r.id = $2 AND t.id = $3
+        AND p.version = r.version + 1 AND t.type = 'render' AND t.status = 'succeeded'
+    `, [workspace, revision, renderTask]);
+    if (current.rowCount === 0) throw new StaleRevisionError();
     return this._idempotent({
       tenantScope: workspace, workspaceId: workspace, operationScope: "approval.create", key: idempotencyKey,
-      input: { revisionId: revision, renderTaskId: renderTask }, resourceType: "approval"
+      input: { revisionId: revision, renderTaskId: renderTask, decision }, resourceType: "approval"
     }, async (client) => {
       await this._workspace(client, actor, workspace, true);
       const valid = await client.query(`
         SELECT 1 FROM revisions r
+        JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
         JOIN tasks t ON t.workspace_id = r.workspace_id AND t.revision_id = r.id
+        JOIN workspace_memberships m ON m.workspace_id = r.workspace_id AND m.user_id = $4
         WHERE r.workspace_id = $1 AND r.id = $2 AND t.id = $3
-          AND t.type = 'render' AND t.status = 'succeeded'
-      `, [workspace, revision, renderTask]);
+          AND p.version = r.version + 1
+          AND m.role IN ('owner', 'admin') AND t.type = 'render' AND t.status = 'succeeded'
+        FOR UPDATE OF p, r, t, m
+      `, [workspace, revision, renderTask, principal.userId]);
       if (valid.rowCount === 0) throw new StaleRevisionError();
+      const existing = await client.query(`
+        SELECT 1 FROM approvals
+        WHERE workspace_id = $1 AND revision_id = $2 AND render_task_id = $3
+          AND state IN ('approved', 'rejected')
+      `, [workspace, revision, renderTask]);
+      if (existing.rowCount !== 0) throw new ConflictError("An approval decision already exists for this render", "INVALID_STATE_TRANSITION");
       const result = await client.query(`
-        INSERT INTO approvals(id, workspace_id, revision_id, render_task_id, state)
-        VALUES ($1, $2, $3, $4, 'approved') RETURNING *
-      `, [`approval_${this.idFactory()}`, workspace, revision, renderTask]);
+        INSERT INTO approvals(id, workspace_id, revision_id, render_task_id, state, decided_by_subject_id)
+        VALUES ($1, $2, $3, $4, $5, $6) RETURNING *
+      `, [`approval_${this.idFactory()}`, workspace, revision, renderTask, decision, principal.userId]);
       const approval = approvalRow(result.rows[0]);
-      await this._record(client, actor, workspace, "approval.recorded", "approval", approval.id, { revisionId: revision, renderTaskId: renderTask });
+      await this._record(client, actor, workspace, `approval.${decision}`, "approval", approval.id, { revisionId: revision, renderTaskId: renderTask, decidedBySubjectId: principal.userId });
       return approval;
     });
   }
@@ -925,6 +1045,25 @@ export class PostgresControlPlane {
     const renderTask = required(renderTaskId, "renderTaskId");
     const approval = required(approvalId, "approvalId");
     const safeProfile = required(profile, "profile");
+    await this._workspace(this.pool, actor, workspace);
+    const refs = await this.pool.query(`
+      SELECT 1 FROM revisions r
+      JOIN tasks t ON t.workspace_id = r.workspace_id AND t.id = $3
+      JOIN approvals a ON a.workspace_id = r.workspace_id AND a.id = $4
+      WHERE r.workspace_id = $1 AND r.id = $2 AND t.workspace_id = $1 AND a.workspace_id = $1
+    `, [workspace, revision, renderTask, approval]);
+    if (refs.rowCount === 0) throw new ResourceNotFoundError();
+    const gate = await this.pool.query(`
+      SELECT 1 FROM approvals a
+      JOIN revisions r ON r.workspace_id = a.workspace_id AND r.id = a.revision_id
+      JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+      JOIN tasks t ON t.workspace_id = a.workspace_id AND t.id = a.render_task_id
+      JOIN workspace_memberships m ON m.workspace_id = a.workspace_id AND m.user_id = a.decided_by_subject_id
+      WHERE a.workspace_id = $1 AND a.id = $2 AND a.revision_id = $3 AND a.render_task_id = $4
+        AND a.state = 'approved' AND m.role IN ('owner', 'admin') AND p.version = r.version + 1
+        AND t.revision_id = $3 AND t.type = 'render' AND t.status = 'succeeded'
+    `, [workspace, approval, revision, renderTask]);
+    if (gate.rowCount === 0) throw new ApprovalRequiredError();
     return this._idempotent({
       tenantScope: workspace, workspaceId: workspace, operationScope: "export.create", key: idempotencyKey,
       input: { revisionId: revision, renderTaskId: renderTask, approvalId: approval, profile: safeProfile }, resourceType: "export"
@@ -933,10 +1072,15 @@ export class PostgresControlPlane {
       const valid = await client.query(`
         SELECT 1
         FROM approvals a
+        JOIN revisions r ON r.workspace_id = a.workspace_id AND r.id = a.revision_id
+        JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
         JOIN tasks t ON t.workspace_id = a.workspace_id AND t.id = a.render_task_id
+        JOIN workspace_memberships m ON m.workspace_id = a.workspace_id AND m.user_id = a.decided_by_subject_id
         WHERE a.workspace_id = $1 AND a.id = $2 AND a.revision_id = $3
           AND a.render_task_id = $4 AND a.state = 'approved'
+          AND m.role IN ('owner', 'admin') AND p.version = r.version + 1
           AND t.revision_id = $3 AND t.type = 'render' AND t.status = 'succeeded'
+        FOR UPDATE OF p, r, a, t, m
       `, [workspace, approval, revision, renderTask]);
       if (valid.rowCount === 0) throw new ApprovalRequiredError();
       const result = await client.query(`
@@ -978,31 +1122,63 @@ export class PostgresControlPlane {
     if (!URL.canParse(downloadUrl) || new URL(downloadUrl).protocol !== "https:") throw new ValidationError("downloadUrl must be an HTTPS URL");
     const expiry = required(expiresAt, "expiresAt");
     return this._transaction(async (client) => {
-      const selected = await client.query("SELECT * FROM exports WHERE id = $1 FOR UPDATE", [id]);
+      const selected = await client.query("SELECT * FROM exports WHERE id = $1", [id]);
       if (selected.rowCount === 0) throw new ResourceNotFoundError();
-      await this._workspace(client, actor, selected.rows[0].workspace_id, true);
+      const workspace = selected.rows[0].workspace_id;
+      await this._workspace(client, actor, workspace, true);
+      const valid = await client.query(`
+        SELECT 1 FROM exports e
+        JOIN revisions r ON r.workspace_id = e.workspace_id AND r.id = e.revision_id
+        JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+        JOIN approvals a ON a.workspace_id = e.workspace_id AND a.id = e.approval_id
+        JOIN tasks t ON t.workspace_id = e.workspace_id AND t.id = e.render_task_id
+        JOIN workspace_memberships m ON m.workspace_id = a.workspace_id AND m.user_id = a.decided_by_subject_id
+        WHERE e.workspace_id = $1 AND e.id = $2 AND e.state IN ('queued', 'in_progress')
+          AND p.version = r.version + 1 AND a.state = 'approved' AND m.role IN ('owner', 'admin')
+          AND a.revision_id = e.revision_id AND a.render_task_id = e.render_task_id
+          AND t.revision_id = e.revision_id AND t.type = 'render' AND t.status = 'succeeded'
+        FOR UPDATE OF p, e, r, a, t, m
+      `, [workspace, id]);
+      if (valid.rowCount === 0) throw new ApprovalRequiredError();
       const result = await client.query(`
         UPDATE exports
         SET state = 'succeeded', download_url = $2, download_url_expires_at = $3::timestamptz, updated_at = now()
         WHERE id = $1 RETURNING *
       `, [id, downloadUrl, expiry]);
-      await this._record(client, actor, selected.rows[0].workspace_id, "export.succeeded", "export", id);
+      await this._record(client, actor, workspace, "export.succeeded", "export", id);
       return exportRow(result.rows[0]);
     });
   }
 
   async getExportDownload(actor, workspaceId, exportId) {
     const workspace = required(workspaceId, "workspaceId");
-    await this._workspace(this.pool, actor, workspace);
-    const result = await this.pool.query(`
-      SELECT * FROM exports WHERE workspace_id = $1 AND id = $2
-    `, [workspace, required(exportId, "exportId")]);
-    if (result.rowCount === 0) throw new ResourceNotFoundError();
-    const record = exportRow(result.rows[0]);
-    if (record.state !== "succeeded" || !record.downloadUrl || !record.downloadUrlExpiresAt) {
-      throw new DependencyUnavailableError();
-    }
-    return record;
+    const id = required(exportId, "exportId");
+    return this._transaction(async (client) => {
+      await this._workspace(client, actor, workspace);
+      const result = await client.query(`
+        SELECT e.* FROM exports e
+        JOIN revisions r ON r.workspace_id = e.workspace_id AND r.id = e.revision_id
+        JOIN projects p ON p.workspace_id = r.workspace_id AND p.id = r.project_id
+        JOIN approvals a ON a.workspace_id = e.workspace_id AND a.id = e.approval_id
+        JOIN tasks t ON t.workspace_id = e.workspace_id AND t.id = e.render_task_id
+        JOIN workspace_memberships m ON m.workspace_id = a.workspace_id AND m.user_id = a.decided_by_subject_id
+        WHERE e.workspace_id = $1 AND e.id = $2
+          AND p.version = r.version + 1 AND a.state = 'approved' AND m.role IN ('owner', 'admin')
+          AND a.revision_id = e.revision_id AND a.render_task_id = e.render_task_id
+          AND t.revision_id = e.revision_id AND t.type = 'render' AND t.status = 'succeeded'
+        FOR UPDATE OF p, e, r, a, t, m
+      `, [workspace, id]);
+      if (result.rowCount === 0) {
+        const exists = await client.query("SELECT 1 FROM exports WHERE workspace_id = $1 AND id = $2", [workspace, id]);
+        if (exists.rowCount === 0) throw new ResourceNotFoundError();
+        throw new ApprovalRequiredError();
+      }
+      const record = exportRow(result.rows[0]);
+      if (record.state !== "succeeded" || !record.downloadUrl || !record.downloadUrlExpiresAt || Date.parse(record.downloadUrlExpiresAt) <= Date.parse(this.clock())) {
+        throw new DependencyUnavailableError();
+      }
+      return record;
+    });
   }
 
   async recordUsageReference(actor, { workspaceId, taskId = null, units, kind = "task", reference = null } = {}) {
@@ -1339,7 +1515,8 @@ function taskRow(row) {
 function approvalRow(row) {
   return {
     id: row.id, workspaceId: row.workspace_id, revisionId: row.revision_id,
-    renderTaskId: row.render_task_id, state: row.state, createdAt: iso(row.created_at)
+    renderTaskId: row.render_task_id, state: row.state,
+    decidedBySubjectId: row.decided_by_subject_id ?? null, createdAt: iso(row.created_at)
   };
 }
 

@@ -29,6 +29,8 @@ import {
   X
 } from "lucide-react";
 import type {
+  ApprovalDecision,
+  ApprovalRecord,
   Asset,
   Candidate,
   ControlPlaneApi,
@@ -66,6 +68,7 @@ const emptyWorkspace: WorkspaceData = {
   selectedCandidateId: null,
   render: null,
   preview: null,
+  approval: null,
   exports: [],
   hasActiveTasks: false
 };
@@ -90,6 +93,10 @@ function statusLabel(state: RenderJob["state"] | ExportRecord["state"]) {
     cancelled: "已取消",
     expired: "已过期"
   }[state];
+}
+
+function exportStatusLabel(state: ExportRecord["state"]) {
+  return state === "failed" ? "导出失败" : statusLabel(state);
 }
 
 function PageMessage({
@@ -242,7 +249,7 @@ function ProjectView({ data, onNavigate }: { data: WorkspaceData; onNavigate: (v
           <ol className="project-checklist">
             {[
               ["素材已就绪", data.assets.length > 0, "assets"],
-              ["脚本与分镜已审核", data.scenes.length > 0, "storyboard"],
+              ["脚本与分镜已保存", data.scenes.length > 0, "storyboard"],
               ["候选方案已确认", Boolean(data.selectedCandidateId), "candidates"],
               ["预览已准备", data.render?.state === "succeeded", "preview"],
               ["成片已导出", data.exports.some((item) => item.state === "succeeded"), "exports"]
@@ -350,7 +357,7 @@ function StoryboardView({ scenes, onSave, onGenerate }: { scenes: StoryboardScen
       <SectionHeading eyebrow="脚本与分镜" title="逐镜确认叙事与口播" description="镜头依次建立兴趣、证明卖点、带入场景，再给出清晰行动。" action={
         <button className="button primary" type="button" onClick={() => void save()} disabled={saving || draft.length === 0}>
           {saving ? <LoaderCircle className="spin" aria-hidden="true" /> : <Save aria-hidden="true" />}
-          {saving ? "正在保存…" : "保存审核"}
+          {saving ? "正在保存…" : "保存修改"}
         </button>
       } />
       <p className="live-message" role="status">{saved ? "脚本与分镜已保存" : ""}</p>
@@ -484,10 +491,46 @@ function RenderView({ render, selectedId, onStart, onRetry, onNavigate }: {
   );
 }
 
-function PreviewView({ render, preview, onNavigate }: { render: RenderJob | null; preview: PreviewMedia | null; onNavigate: (view: ViewId) => void }) {
-  const [checks, setChecks] = useState({ captions: true, brand: false, audio: false, cta: false });
+function PreviewView({ render, preview, approval, approvalStale, onReview, onNavigate }: {
+  render: RenderJob | null;
+  preview: PreviewMedia | null;
+  approval: ApprovalRecord | null;
+  approvalStale: boolean;
+  onReview: (decision: ApprovalDecision) => Promise<void>;
+  onNavigate: (view: ViewId) => void;
+}) {
+  const [checks, setChecks] = useState({ captions: false, brand: false, audio: false, cta: false });
   const [mediaError, setMediaError] = useState("");
+  const [reviewError, setReviewError] = useState("");
+  const [reviewing, setReviewing] = useState(false);
+  const approvalStatusRef = useRef<HTMLDivElement>(null);
+  const focusApprovalAfterReviewRef = useRef(false);
   const complete = Object.values(checks).every(Boolean);
+
+  useEffect(() => {
+    if (!focusApprovalAfterReviewRef.current || !approval) return;
+    focusApprovalAfterReviewRef.current = false;
+    approvalStatusRef.current?.focus();
+  }, [approval]);
+
+  useEffect(() => {
+    setChecks({ captions: false, brand: false, audio: false, cta: false });
+    setMediaError("");
+  }, [render?.id]);
+
+  async function review(decision: ApprovalDecision) {
+    setReviewing(true);
+    setReviewError("");
+    focusApprovalAfterReviewRef.current = true;
+    try {
+      await onReview(decision);
+    } catch (reason) {
+      focusApprovalAfterReviewRef.current = false;
+      setReviewError(reason instanceof Error ? reason.message : "审核决定未能提交，请重试");
+    } finally {
+      setReviewing(false);
+    }
+  }
 
   if (render?.state !== "succeeded" || !preview) {
     return <div className="view"><SectionHeading eyebrow="预览" title="检查成片内容" description="预览准备好后，可从字幕、品牌、声音和行动信息四方面审核。" /><EmptyBlock icon={Play} title="预览尚未准备好" description="请等待渲染完成，或处理未完成的渲染任务。" action={<button className="button secondary" type="button" onClick={() => onNavigate("render")}>查看渲染<ArrowRight aria-hidden="true" /></button>} /></div>;
@@ -524,36 +567,64 @@ function PreviewView({ render, preview, onNavigate }: { render: RenderJob | null
               </label>
             ))}
           </div>
-          <button className="button primary review-next" type="button" disabled={!complete} onClick={() => onNavigate("exports")}><CheckCircle2 aria-hidden="true" />{complete ? "审核通过，前往导出" : "完成全部检查后导出"}</button>
+          <div ref={approvalStatusRef} className={`approval-state ${approvalStale ? "pending" : approval?.state ?? "pending"}`} role="status" aria-live="polite" aria-atomic="true" tabIndex={-1}>
+            <strong>{approvalStale ? "审核状态待刷新" : approval?.state === "approved" ? "服务端审核已通过" : approval?.state === "rejected" ? "服务端审核已拒绝" : approval?.state === "revoked" ? "审核已失效" : "等待提交审核决定"}</strong>
+            <span>{approvalStale ? "当前同步未完成，不能据此创建导出。" : approval?.state === "approved" ? "当前 revision 与预览已获准导出。" : approval?.state === "rejected" ? "请修改分镜或候选方案并生成新的预览。" : approval?.state === "revoked" ? "内容或预览已经变化，需要对新版本重新审核。" : "检查项只帮助复核，批准结果以服务端记录为准。"}</span>
+          </div>
+          {reviewError && <p className="form-error" role="alert">{reviewError}</p>}
+          {!approvalStale && approval?.state === "approved" ? (
+            <button className="button primary review-next" type="button" onClick={() => onNavigate("exports")}><FileVideo2 aria-hidden="true" />前往导出</button>
+          ) : !approvalStale && (approval?.state === "rejected" || approval?.state === "revoked") ? (
+            <button className="button secondary review-next" type="button" onClick={() => onNavigate("storyboard")}><Clapperboard aria-hidden="true" />修改分镜</button>
+          ) : (
+            <div className="review-actions">
+              <button className="button secondary" type="button" disabled={approvalStale || reviewing} onClick={() => void review("rejected")}><X aria-hidden="true" />拒绝此预览</button>
+              <button className="button primary" type="button" disabled={approvalStale || !complete || reviewing} onClick={() => void review("approved")}>
+                {reviewing ? <LoaderCircle className="spin" aria-hidden="true" /> : <CheckCircle2 aria-hidden="true" />}
+                {reviewing ? "正在提交…" : complete ? "提交审核通过" : "完成检查后提交"}
+              </button>
+            </div>
+          )}
         </section>
       </div>
     </div>
   );
 }
 
-function ExportsView({ exports, canExport, onCreate, onDownload }: {
+function ExportsView({ exports, approval, approvalStale, canExport, onCreate, onDownload }: {
   exports: ExportRecord[];
+  approval: ApprovalRecord | null;
+  approvalStale: boolean;
   canExport: boolean;
   onCreate: () => Promise<void>;
   onDownload: (id: string) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [failed, setFailed] = useState(false);
 
   async function act(action: () => Promise<void>, success: string) {
     setBusy(true);
     setMessage("");
-    try { await action(); setMessage(success); } catch (reason) { setMessage(reason instanceof Error ? reason.message : "操作未完成"); } finally { setBusy(false); }
+    setFailed(false);
+    try { await action(); setMessage(success); } catch (reason) { setFailed(true); setMessage(reason instanceof Error ? reason.message : "操作未完成"); } finally { setBusy(false); }
   }
 
   return (
     <div className="view">
-      <SectionHeading eyebrow="导出记录" title="获取并管理成片" description="只有已完成的文件可以下载；未完成记录会保留状态，便于后续处理。" action={
+      <SectionHeading eyebrow="导出记录" title="获取并管理成片" description="服务端审核通过后才能创建导出；失败或失效记录会保留状态。" action={
         <button className="button primary" type="button" disabled={!canExport || busy} onClick={() => void act(onCreate, "已加入导出队列")}><FileVideo2 aria-hidden="true" />创建导出</button>
       } />
-      <p className="live-message" aria-live="polite">{message}</p>
+      <div className={`approval-state ${approvalStale ? "pending" : approval?.state ?? "pending"}`} role="status">
+        <strong>{approvalStale ? "审核状态待刷新" : approval?.state === "approved" ? "已获服务端批准" : approval?.state === "rejected" ? "审核已拒绝" : approval?.state === "revoked" ? "审核已失效" : "当前预览待审核"}</strong>
+        <span>{canExport ? "可以为当前 revision 和预览创建导出。" : approvalStale ? "当前同步未完成，不能创建导出。" : "返回预览页完成或处理审核后再导出。"}</span>
+      </div>
+      <p className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+        导出状态：{exports.length === 0 ? "暂无记录" : exports.map((record) => `${record.name}${exportStatusLabel(record.state)}`).join("，")}
+      </p>
+      <p className={failed ? "form-error" : "live-message"} role={failed ? "alert" : "status"}>{message}</p>
       {exports.length === 0 ? (
-        <EmptyBlock icon={History} title="还没有导出记录" description={canExport ? "预览检查通过后，在这里创建第一份成片。" : "预览完成后才可以创建导出。"} />
+        <EmptyBlock icon={History} title="还没有导出记录" description={canExport ? "服务端审核通过后，在这里创建第一份成片。" : "预览完成并通过服务端审核后才可以创建导出。"} />
       ) : (
         <section className="export-section" aria-labelledby="exports-title">
           <div className="list-heading"><h2 id="exports-title">全部文件</h2><span>{exports.length} 条记录</span></div>
@@ -565,8 +636,12 @@ function ExportsView({ exports, canExport, onCreate, onDownload }: {
                 {exports.map((record) => (
                   <tr key={record.id}>
                     <td><span className="file-cell"><FileVideo2 aria-hidden="true" /><span><strong>{record.name}</strong><small>{record.sizeLabel ?? "等待生成"}</small></span></span></td>
-                    <td>{record.profile}</td><td>{formatDate(record.createdAt)}</td><td><span className={`status ${record.state}`}>{statusLabel(record.state)}</span></td>
-                    <td><button className="icon-button" type="button" aria-label={`下载 ${record.name}`} title="下载" disabled={record.state !== "succeeded" || busy} onClick={() => void act(() => onDownload(record.id), "下载已准备好")}><Download aria-hidden="true" /></button></td>
+                    <td>{record.profile}</td><td>{formatDate(record.createdAt)}</td><td><span className={`status ${record.state}`}>{exportStatusLabel(record.state)}</span>{record.errorMessage && <small className="export-error">{record.errorMessage}</small>}</td>
+                    <td>{record.state === "failed" || record.state === "expired" ? (
+                      <button className="icon-button" type="button" aria-label={`重新创建 ${record.name}`} title="重新创建" disabled={!canExport || busy} onClick={() => void act(onCreate, "已重新加入导出队列")}><RefreshCw aria-hidden="true" /></button>
+                    ) : (
+                      <button className="icon-button" type="button" aria-label={`下载 ${record.name}`} title="下载" disabled={record.state !== "succeeded" || busy} onClick={() => void act(() => onDownload(record.id), "下载已准备好")}><Download aria-hidden="true" /></button>
+                    )}</td>
                   </tr>
                 ))}
               </tbody>
@@ -619,7 +694,7 @@ export function App({ api }: AppProps) {
   }, [load]);
 
   useEffect(() => {
-    const markOnline = () => setSyncState("synced");
+    const markOnline = () => { void load(); };
     const markOffline = () => setSyncState("offline");
     window.addEventListener("online", markOnline);
     window.addEventListener("offline", markOffline);
@@ -627,7 +702,7 @@ export function App({ api }: AppProps) {
       window.removeEventListener("online", markOnline);
       window.removeEventListener("offline", markOffline);
     };
-  }, []);
+  }, [load]);
 
   useEffect(() => {
     if (loadState !== "ready" || !data.hasActiveTasks) return;
@@ -744,11 +819,11 @@ export function App({ api }: AppProps) {
         <main id="main-content" className="content" tabIndex={-1} ref={mainRef} aria-label="当前工作步骤">
           {activeView === "project" && <ProjectView data={data} onNavigate={navigate} />}
           {activeView === "assets" && <AssetsView assets={data.assets} onUpload={(files) => mutate(async () => { const assets = await api.uploadAssets(files); setData((current) => ({ ...current, assets: [...current.assets, ...assets] })); })} />}
-          {activeView === "storyboard" && <StoryboardView scenes={data.scenes} onSave={(scenes) => mutate(async () => { const saved = await api.saveStoryboard(scenes); setData((current) => ({ ...current, scenes: saved })); })} onGenerate={api.startGeneration ? () => mutate(async () => { const render = await api.startGeneration!(); setData((current) => ({ ...current, render, hasActiveTasks: true })); }) : undefined} />}
-          {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData((current) => ({ ...current, selectedCandidateId: id })); })} onNavigate={navigate} />}
-          {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={(id) => mutate(async () => { const render = await api.startRender(id); setData((current) => ({ ...current, render, hasActiveTasks: true })); })} onRetry={() => mutate(async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render, hasActiveTasks: true })); })} onNavigate={navigate} />}
-          {activeView === "preview" && <PreviewView render={data.render} preview={data.preview} onNavigate={navigate} />}
-          {activeView === "exports" && <ExportsView exports={data.exports} canExport={data.render?.state === "succeeded" && Boolean(data.preview)} onCreate={() => mutate(async () => { const record = await api.createExport(); setData((current) => ({ ...current, exports: [record, ...current.exports], hasActiveTasks: true })); })} onDownload={(id) => mutate(() => api.downloadExport(id))} />}
+          {activeView === "storyboard" && <StoryboardView scenes={data.scenes} onSave={(scenes) => mutate(async () => { await api.saveStoryboard(scenes); setData(await api.refreshWorkspace()); })} onGenerate={api.startGeneration ? () => mutate(async () => { const render = await api.startGeneration!(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); }) : undefined} />}
+          {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData(await api.refreshWorkspace()); })} onNavigate={navigate} />}
+          {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={(id) => mutate(async () => { const render = await api.startRender(id); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onRetry={() => mutate(async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onNavigate={navigate} />}
+          {activeView === "preview" && <PreviewView render={data.render} preview={data.preview} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} onReview={(decision) => mutate(async () => { const approval = await api.recordApproval(decision); setData((current) => ({ ...current, approval })); })} onNavigate={navigate} />}
+          {activeView === "exports" && <ExportsView exports={data.exports} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} canExport={syncState === "synced" && data.render?.state === "succeeded" && Boolean(data.preview) && data.approval?.state === "approved"} onCreate={() => mutate(async () => { const record = await api.createExport(); setData((current) => ({ ...current, exports: [record, ...current.exports], hasActiveTasks: true })); })} onDownload={(id) => mutate(() => api.downloadExport(id))} />}
         </main>
       </div>
     </div>

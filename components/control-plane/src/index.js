@@ -261,8 +261,46 @@ export class ControlPlane {
       project.version += 1;
       this.revisions.set(revision.id, revision);
       this._record(actor, workspaceId, "revision.created", "revision", revision.id, { projectId, version: revision.version });
+      this._invalidateRevisionArtifacts(actor, workspaceId, projectId, revision.id);
       return revision;
     });
+  }
+
+  _isCurrentRevision(revision) {
+    const project = this.projects.get(revision?.projectId);
+    return Boolean(project && project.version === revision.version + 1);
+  }
+
+  _invalidateRevisionArtifacts(actor, workspaceId, projectId, currentRevisionId) {
+    for (const task of this.tasks.values()) {
+      if (task.workspaceId !== workspaceId || task.projectId !== projectId || task.revisionId === currentRevisionId || task.type !== "render") continue;
+      if (!["queued", "in_progress", "succeeded"].includes(task.status)) continue;
+      task.status = "expired";
+      task.statusReference = {
+        state: "expired",
+        source: "control-plane",
+        detail: { code: "STALE_REVISION", message: "Render invalidated by a newer revision", retryable: false },
+        updatedAt: this.clock()
+      };
+      task.mediaAssetId = null;
+      task.previewAssetId = null;
+      task.updatedAt = this.clock();
+      this._record(actor, workspaceId, "task.expired", "task", task.id, { reason: "stale_revision", revisionId: task.revisionId });
+    }
+    for (const approval of this.approvals.values()) {
+      const approvalRevision = this.revisions.get(approval.revisionId);
+      if (approval.workspaceId !== workspaceId || approvalRevision?.projectId !== projectId || approval.revisionId === currentRevisionId || !["approved", "rejected"].includes(approval.state)) continue;
+      approval.state = "revoked";
+      this._record(actor, workspaceId, "approval.revoked", "approval", approval.id, { reason: "stale_revision", revisionId: approval.revisionId });
+    }
+    for (const exportRecord of this.exports.values()) {
+      const exportRevision = this.revisions.get(exportRecord.revisionId);
+      if (exportRecord.workspaceId !== workspaceId || exportRevision?.projectId !== projectId || exportRecord.revisionId === currentRevisionId || exportRecord.state === "expired") continue;
+      exportRecord.state = "expired";
+      exportRecord.downloadUrl = null;
+      exportRecord.downloadUrlExpiresAt = null;
+      this._record(actor, workspaceId, "export.expired", "export", exportRecord.id, { reason: "stale_revision", revisionId: exportRecord.revisionId });
+    }
   }
 
   listRevisions(actor, workspaceId, projectId) {
@@ -416,6 +454,14 @@ export class ControlPlane {
       templateId = required(templateId, "templateId");
       if (this.templates.get(templateId)?.workspaceId !== workspaceId) throw new ResourceNotFoundError();
     }
+    for (const [field, assetId] of [["mediaAssetId", mediaAssetId], ["previewAssetId", previewAssetId]]) {
+      if (assetId === null) continue;
+      const asset = this.assets.get(required(assetId, field));
+      if (!asset || asset.workspaceId !== workspaceId || (projectId && asset.projectId !== projectId)) throw new ResourceNotFoundError();
+    }
+    if (type === "render" && revisionId !== null && !this._isCurrentRevision(this.revisions.get(revisionId))) {
+      throw new StaleRevisionError();
+    }
     return this._idempotent(`task:create:${workspaceId}`, required(idempotencyKey, "idempotencyKey"), {
       projectId, revisionId, templateId, type, timeoutSeconds, maxRetries, input
     }, () => {
@@ -469,6 +515,9 @@ export class ControlPlane {
     const task = this.tasks.get(required(taskId, "taskId"));
     if (!task) throw new ResourceNotFoundError();
     this._workspace(actor, task.workspaceId, true);
+    if (task.type === "render" && task.revisionId && !this._isCurrentRevision(this.revisions.get(task.revisionId))) {
+      throw new StaleRevisionError();
+    }
     task.progress = progress === null ? null : taskProgress(progress);
     task.stages = taskStages(stages);
     for (const [field, assetId] of [["mediaAssetId", mediaAssetId], ["previewAssetId", previewAssetId]]) {
@@ -489,6 +538,9 @@ export class ControlPlane {
     this._workspace(actor, workspace);
     const original = this.tasks.get(required(taskId, "taskId"));
     if (!original || original.workspaceId !== workspace) throw new ResourceNotFoundError();
+    if (original.type === "render" && original.revisionId && !this._isCurrentRevision(this.revisions.get(original.revisionId))) {
+      throw new StaleRevisionError();
+    }
     return this._idempotent(`task:retry:${workspace}:${original.id}`, idempotencyKey, { taskId: original.id }, () => {
       if (!["failed", "expired"].includes(original.status) || original.retryCount >= original.maxRetries) {
         throw new ConflictError("task is not retryable", "INVALID_STATE_TRANSITION");
@@ -556,27 +608,32 @@ export class ControlPlane {
     return task ? createTaskReference(task) : null;
   }
 
-  recordApproval(actor, { workspaceId, revisionId, renderTaskId, idempotencyKey } = {}) {
+  recordApproval(actor, { workspaceId, revisionId, renderTaskId, decision = "approved", idempotencyKey } = {}) {
     this._workspace(actor, required(workspaceId, "workspaceId"), true);
     const revision = this.revisions.get(required(revisionId, "revisionId"));
     const renderTask = this.tasks.get(required(renderTaskId, "renderTaskId"));
     if (!revision || revision.workspaceId !== workspaceId || !renderTask || renderTask.workspaceId !== workspaceId) {
       throw new ResourceNotFoundError();
     }
-    return this._idempotent(`approval:create:${workspaceId}`, idempotencyKey, { revisionId, renderTaskId }, () => {
+    if (!this._isCurrentRevision(revision)) throw new StaleRevisionError();
+    if (!["approved", "rejected"].includes(decision)) throw new ValidationError("decision is invalid");
+    return this._idempotent(`approval:create:${workspaceId}`, idempotencyKey, { revisionId, renderTaskId, decision }, () => {
       if (renderTask.type !== "render" || renderTask.revisionId !== revisionId || renderTask.status !== "succeeded") {
         throw new StaleRevisionError();
       }
+      const existing = [...this.approvals.values()].find((approval) => approval.workspaceId === workspaceId && approval.revisionId === revisionId && approval.renderTaskId === renderTaskId && ["approved", "rejected"].includes(approval.state));
+      if (existing) throw new ConflictError("An approval decision already exists for this render", "INVALID_STATE_TRANSITION");
       const approval = {
         id: `approval_${this.idFactory()}`,
         workspaceId,
         revisionId,
         renderTaskId,
-        state: "approved",
+        state: decision,
+        decidedBySubjectId: actor.userId,
         createdAt: this.clock()
       };
       this.approvals.set(approval.id, approval);
-      this._record(actor, workspaceId, "approval.recorded", "approval", approval.id, { revisionId, renderTaskId });
+      this._record(actor, workspaceId, `approval.${decision}`, "approval", approval.id, { revisionId, renderTaskId, decidedBySubjectId: actor.userId });
       return approval;
     });
   }
@@ -603,8 +660,13 @@ export class ControlPlane {
     if (!revision || revision.workspaceId !== workspaceId || !renderTask || renderTask.workspaceId !== workspaceId || !approval || approval.workspaceId !== workspaceId) {
       throw new ResourceNotFoundError();
     }
+    const approverRole = approval.decidedBySubjectId ? this.getWorkspaceRole(approval.decidedBySubjectId, workspaceId) : null;
+    if (approval.state !== "approved" || !["owner", "admin"].includes(approverRole) || !this._isCurrentRevision(revision) || approval.revisionId !== revisionId || approval.renderTaskId !== renderTaskId ||
+        renderTask.revisionId !== revisionId || renderTask.type !== "render" || renderTask.status !== "succeeded") {
+      throw new ApprovalRequiredError();
+    }
     return this._idempotent(`export:create:${workspaceId}`, idempotencyKey, { revisionId, renderTaskId, approvalId, profile }, () => {
-      if (approval.state !== "approved" || approval.revisionId !== revisionId || approval.renderTaskId !== renderTaskId ||
+      if (approval.state !== "approved" || !["owner", "admin"].includes(approverRole) || !this._isCurrentRevision(revision) || approval.revisionId !== revisionId || approval.renderTaskId !== renderTaskId ||
           renderTask.revisionId !== revisionId || renderTask.type !== "render" || renderTask.status !== "succeeded") {
         throw new ApprovalRequiredError();
       }
@@ -628,6 +690,12 @@ export class ControlPlane {
     const exportRecord = this.exports.get(required(exportId, "exportId"));
     if (!exportRecord) throw new ResourceNotFoundError();
     this._workspace(actor, exportRecord.workspaceId, true);
+    const revision = this.revisions.get(exportRecord.revisionId);
+    const approval = this.approvals.get(exportRecord.approvalId);
+    const renderTask = this.tasks.get(exportRecord.renderTaskId);
+    if (!revision || !approval || !renderTask || !this._isCurrentRevision(revision) || approval.state !== "approved" || !["owner", "admin"].includes(this.getWorkspaceRole(approval.decidedBySubjectId, exportRecord.workspaceId)) || renderTask.status !== "succeeded") {
+      throw new ApprovalRequiredError();
+    }
     if (!URL.canParse(downloadUrl) || new URL(downloadUrl).protocol !== "https:") throw new ValidationError("downloadUrl must be an HTTPS URL");
     exportRecord.state = "succeeded";
     exportRecord.downloadUrl = downloadUrl;
@@ -640,9 +708,16 @@ export class ControlPlane {
     this._workspace(actor, required(workspaceId, "workspaceId"));
     const exportRecord = this.exports.get(required(exportId, "exportId"));
     if (!exportRecord || exportRecord.workspaceId !== workspaceId) throw new ResourceNotFoundError();
+    const revision = this.revisions.get(exportRecord.revisionId);
+    const approval = this.approvals.get(exportRecord.approvalId);
+    const renderTask = this.tasks.get(exportRecord.renderTaskId);
+    if (!revision || !approval || !renderTask || !this._isCurrentRevision(revision) || approval.state !== "approved" || !["owner", "admin"].includes(this.getWorkspaceRole(approval.decidedBySubjectId, workspaceId)) || renderTask.status !== "succeeded") {
+      throw new ApprovalRequiredError();
+    }
     if (exportRecord.state !== "succeeded" || !exportRecord.downloadUrl || !exportRecord.downloadUrlExpiresAt) {
       throw new DependencyUnavailableError();
     }
+    if (Date.parse(exportRecord.downloadUrlExpiresAt) <= Date.parse(this.clock())) throw new DependencyUnavailableError();
     return clone(exportRecord);
   }
 
