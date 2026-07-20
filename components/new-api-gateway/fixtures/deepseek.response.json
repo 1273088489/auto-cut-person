@@ -1,0 +1,6 @@
+{
+  "choices": [
+    {"message": {"role": "assistant", "content": "{\"suggested_description\":\"Synthetic suggestion\"}"}, "finish_reason": "stop"}
+  ],
+  "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+}

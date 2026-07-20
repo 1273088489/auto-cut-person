@@ -17,14 +17,17 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
+import select
+import socket
 import sqlite3
 import sys
 import threading
 from typing import Any, Callable, Mapping, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from uuid import uuid4
 
 from agnes_contract import (
@@ -51,6 +54,24 @@ class RuntimeConfigError(RuntimeError):
     pass
 
 
+def _load_deepseek_channel() -> Mapping[str, Any]:
+    path = Path(__file__).resolve().parents[1] / "config" / "deepseek-channel.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeConfigError("DeepSeek channel registry is unavailable") from exc
+    expected = {"provider": "deepseek", "base_url": "https://api.deepseek.com", "path": "/chat/completions", "model": "deepseek-v4-flash", "max_output_tokens": 32768}
+    if type(value) is not dict or any(value.get(key) != item for key, item in expected.items()):
+        raise RuntimeConfigError("DeepSeek channel registry is invalid")
+    return value
+
+
+DEEPSEEK_CHANNEL = _load_deepseek_channel()
+DEEPSEEK_BASE_URL = DEEPSEEK_CHANNEL["base_url"]
+DEEPSEEK_MODEL = DEEPSEEK_CHANNEL["model"]
+DEEPSEEK_MAX_OUTPUT_TOKENS = DEEPSEEK_CHANNEL["max_output_tokens"]
+
+
 class UpstreamFailure(RuntimeError):
     def __init__(
         self,
@@ -68,6 +89,10 @@ class OutputValidationFailure(RuntimeError):
     pass
 
 
+class RequestCancelled(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class GatewayResponse:
     status: int
@@ -80,6 +105,7 @@ class GatewayConfig:
     worker_token_file: Path
     new_api_token_file: Path
     agnes_video_key_file: Path
+    deepseek_api_key_file: Path
     new_api_base_url: str
     agnes_video_base_url: str
     state_db: Path
@@ -108,6 +134,7 @@ class GatewayConfig:
             worker_token_file=Path(required("WORKER_GATEWAY_TOKEN_FILE")),
             new_api_token_file=Path(required("NEW_API_GATEWAY_TOKEN_FILE")),
             agnes_video_key_file=Path(required("AGNES_VIDEO_API_KEY_FILE")),
+            deepseek_api_key_file=Path(required("DEEPSEEK_API_KEY_FILE")),
             new_api_base_url=required("NEW_API_UPSTREAM_BASE_URL").rstrip("/"),
             agnes_video_base_url=required("AGNES_VIDEO_BASE_URL").rstrip("/"),
             state_db=Path(environment.get("GATEWAY_STATE_DB", "/var/lib/auto-cut-gateway/runtime.sqlite3")),
@@ -201,6 +228,54 @@ class UrllibTransport:
         token: str,
         body: Optional[Mapping[str, Any]],
         timeout_seconds: float,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        _raise_if_cancelled(cancel_event)
+        if cancel_event is not None:
+            return self._request_cancellable(
+                method, url, token=token, body=body, timeout_seconds=timeout_seconds, cancel_event=cancel_event
+            )
+        return self._request_once(method, url, token=token, body=body, timeout_seconds=timeout_seconds)
+
+    def _request_cancellable(
+        self,
+        method: str,
+        url: str,
+        *,
+        token: str,
+        body: Optional[Mapping[str, Any]],
+        timeout_seconds: float,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        outcome: queue.Queue[tuple[Optional[dict[str, Any]], Optional[Exception]]] = queue.Queue(maxsize=1)
+
+        def run_request() -> None:
+            try:
+                outcome.put((self._request_once(method, url, token=token, body=body, timeout_seconds=timeout_seconds), None))
+            except Exception as exc:
+                outcome.put((None, exc))
+
+        threading.Thread(target=run_request, daemon=True).start()
+        while True:
+            _raise_if_cancelled(cancel_event)
+            try:
+                result, failure = outcome.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if failure is not None:
+                raise failure
+            _raise_if_cancelled(cancel_event)
+            assert result is not None
+            return result
+
+    def _request_once(
+        self,
+        method: str,
+        url: str,
+        *,
+        token: str,
+        body: Optional[Mapping[str, Any]],
+        timeout_seconds: float,
     ) -> dict[str, Any]:
         encoded = None if body is None else _canonical_json(body).encode("utf-8")
         request = Request(url, data=encoded, method=method)
@@ -209,7 +284,8 @@ class UrllibTransport:
         if encoded is not None:
             request.add_header("Content-Type", "application/json")
         try:
-            with urlopen(request, timeout=timeout_seconds) as response:
+            # Bearer credentials must never survive a redirect to another URL.
+            with build_opener(_NoRedirect()).open(request, timeout=timeout_seconds) as response:
                 raw = response.read(MAX_UPSTREAM_BYTES + 1)
                 if len(raw) > MAX_UPSTREAM_BYTES:
                     raise UpstreamFailure(502, {"message": "Provider response exceeded the size limit"})
@@ -231,6 +307,11 @@ class UrllibTransport:
         return _decode_json_object(raw)
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
 class GatewayApplication:
     def __init__(self, config: GatewayConfig, transport: Optional[Any] = None):
         config.validate()
@@ -245,6 +326,7 @@ class GatewayApplication:
         path: str,
         headers: Mapping[str, str],
         body: bytes = b"",
+        cancel_event: Optional[threading.Event] = None,
     ) -> GatewayResponse:
         request_id = _request_id(headers)
         try:
@@ -256,6 +338,9 @@ class GatewayApplication:
             if method == "POST" and path == "/internal/v1/llm/chat":
                 payload = _decode_request_body(body)
                 return self._chat(payload)
+            if method == "POST" and path == "/internal/v1/deepseek/chat":
+                payload = _decode_request_body(body)
+                return self._deepseek_chat(payload, cancel_event=cancel_event)
             if method == "POST" and path == "/internal/v1/images/generations":
                 payload = _decode_request_body(body)
                 return self._image(payload)
@@ -284,6 +369,10 @@ class GatewayApplication:
                 code, status = "UNSUPPORTED_CAPABILITY", 422
             return self._error(status, code, message, False, request_id)
         except TimeoutError:
+            return self._error(504, "PROVIDER_TIMEOUT", "Provider operation timed out", True, request_id)
+        except RequestCancelled:
+            # Client disconnects receive no response. Keep direct callers inside the
+            # shared, allowlisted gateway error contract without extending it here.
             return self._error(504, "PROVIDER_TIMEOUT", "Provider operation timed out", True, request_id)
         except OutputValidationFailure:
             return self._error(
@@ -380,6 +469,82 @@ class GatewayApplication:
             },
         )
 
+    def _deepseek_chat(
+        self, payload: Mapping[str, Any], *, cancel_event: Optional[threading.Event] = None
+    ) -> GatewayResponse:
+        # This endpoint deliberately has no caller-selected provider, model, or URL.
+        allowed = {"messages", "max_output_tokens", "temperature", "top_p", "deadline_ms"}
+        if set(payload) - allowed:
+            raise ContractError("DeepSeek request contains unsupported fields")
+        messages = payload.get("messages")
+        if type(messages) is not list or not messages or len(messages) > 100:
+            raise ContractError("messages must be a non-empty array")
+        normalized_messages: list[dict[str, str]] = []
+        for message in messages:
+            if type(message) is not dict or set(message) != {"role", "content"}:
+                raise ContractError("DeepSeek messages must contain only role and text content")
+            role, content = message.get("role"), message.get("content")
+            if role not in {"system", "user", "assistant"} or not isinstance(content, str) or not content.strip():
+                raise ContractError("DeepSeek messages must be non-empty text")
+            if len(content.encode("utf-8")) > 100_000:
+                raise ContractError("DeepSeek message exceeds the size limit")
+            normalized_messages.append({"role": role, "content": content})
+        request_body: dict[str, Any] = {
+            "model": DEEPSEEK_MODEL,
+            "messages": normalized_messages,
+            "stream": False,
+            "response_format": {"type": "json_object"},
+        }
+        for name, minimum, maximum in (("max_output_tokens", 1, DEEPSEEK_MAX_OUTPUT_TOKENS), ("deadline_ms", 1, 120_000)):
+            value = payload.get(name)
+            if value is not None:
+                if type(value) is not int or not minimum <= value <= maximum:
+                    raise ContractError(f"{name} is outside the supported range")
+                if name == "max_output_tokens":
+                    request_body[name] = value
+        for name in ("temperature", "top_p"):
+            value = payload.get(name)
+            if value is not None:
+                if type(value) not in {int, float} or isinstance(value, bool) or not 0 <= value <= 2:
+                    raise ContractError(f"{name} is outside the supported range")
+                request_body[name] = value
+        timeout = self.config.upstream_timeout_seconds
+        if isinstance(payload.get("deadline_ms"), int):
+            timeout = min(timeout, payload["deadline_ms"] / 1000)
+        _raise_if_cancelled(cancel_event)
+        response = self.transport.request(
+            "POST", DEEPSEEK_BASE_URL + DEEPSEEK_CHANNEL["path"],
+            token=_read_secret(self.config.deepseek_api_key_file, "DeepSeek API key"),
+            body=request_body, timeout_seconds=timeout,
+            cancel_event=cancel_event,
+        )
+        _raise_if_cancelled(cancel_event)
+        choices = response.get("choices")
+        if type(choices) is not list or not choices or type(choices[0]) is not dict:
+            raise OutputValidationFailure("DeepSeek response is missing choices")
+        message = choices[0].get("message")
+        content = message.get("content") if type(message) is dict else None
+        if not isinstance(content, str) or not content.strip() or len(content.encode("utf-8")) > MAX_UPSTREAM_BYTES:
+            raise OutputValidationFailure("DeepSeek response is missing JSON content")
+        try:
+            decoded = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise OutputValidationFailure("DeepSeek response is not JSON") from exc
+        if type(decoded) is not dict or not decoded:
+            raise OutputValidationFailure("DeepSeek response JSON must be a non-empty object")
+        result: dict[str, Any] = {"model": DEEPSEEK_MODEL, "json": decoded,
+                                  "finish_reason": choices[0].get("finish_reason") if isinstance(choices[0].get("finish_reason"), str) else "stop"}
+        usage = response.get("usage")
+        if type(usage) is dict:
+            projected = {}
+            for source, target in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+                value = usage.get(source)
+                if type(value) is int and value >= 0:
+                    projected[target] = value
+            if projected:
+                result["usage"] = projected
+        return GatewayResponse(200, result)
+
     def _image(self, payload: Mapping[str, Any]) -> GatewayResponse:
         model = _required_string(payload, "model")
         upstream_model(model, "image")
@@ -468,6 +633,7 @@ class GatewayApplication:
             _read_secret(self.config.worker_token_file, "worker gateway token")
             _read_secret(self.config.new_api_token_file, "New API gateway token")
             _read_secret(self.config.agnes_video_key_file, "Agnes Video API key")
+            _read_secret(self.config.deepseek_api_key_file, "DeepSeek API key")
             self.idempotency.check()
         except (RuntimeConfigError, OSError, sqlite3.Error):
             return self._error(503, "DEPENDENCY_UNAVAILABLE", "Gateway runtime is not ready", True, request_id)
@@ -524,9 +690,23 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             )
         else:
             body = self.rfile.read(length) if length else b""
-            response = self.server.application.handle(  # type: ignore[attr-defined]
-                self.command, self.path, dict(self.headers.items()), body
+            cancellation = threading.Event()
+            watcher_stop = threading.Event()
+            watcher = threading.Thread(
+                target=_watch_client_disconnect,
+                args=(self.connection, cancellation, watcher_stop),
+                daemon=True,
             )
+            watcher.start()
+            try:
+                response = self.server.application.handle(  # type: ignore[attr-defined]
+                    self.command, self.path, dict(self.headers.items()), body, cancellation
+                )
+            finally:
+                watcher_stop.set()
+                watcher.join(timeout=0.2)
+        if "cancellation" in locals() and cancellation.is_set():
+            return
         encoded = _canonical_json(response.body).encode("utf-8")
         self.send_response(response.status)
         self.send_header("Content-Type", "application/json")
@@ -535,10 +715,34 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         for name, value in (response.headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+
+def _watch_client_disconnect(
+    connection: socket.socket, cancellation: threading.Event, stop: threading.Event
+) -> None:
+    while not stop.wait(0.05):
+        try:
+            readable, _, _ = select.select([connection], [], [], 0.05)
+            if readable and connection.recv(1, socket.MSG_PEEK) == b"":
+                cancellation.set()
+                return
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            cancellation.set()
+            return
+
+
+def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelled()
 
 
 def run(config: Optional[GatewayConfig] = None) -> None:

@@ -46,6 +46,7 @@ The adapter publishes:
 | `GET /health/live` | Process liveness; no dependency claim |
 | `GET /health/ready` | Adapter secret files, URL configuration, and SQLite store are usable |
 | `POST /internal/v1/llm/chat` | Non-streaming Agnes LLM request through New API |
+| `POST /internal/v1/deepseek/chat` | Non-streaming, text-only DeepSeek JSON request |
 | `POST /internal/v1/images/generations` | Agnes Image request through New API |
 | `POST /internal/v1/videos` | Agnes Video submit; returns both `task_id` and `video_id` |
 | `GET /internal/v1/videos/{video_id}` | Poll by URL-encoded `video_id` |
@@ -70,6 +71,17 @@ not prompts or result URLs. Treat it as Docker-administrator-only operational
 state: do not include it in logs, task handoff, or general backups. This local
 SQLite design supports one adapter process; horizontal replicas require a
 shared transactional idempotency store and retention policy in a later task.
+
+DeepSeek uses the independently configured `deepseek-v4-flash` text channel in
+[`config/deepseek-channel.json`](config/deepseek-channel.json). The endpoint
+accepts text messages and bounded generation options only; it fixes the model,
+origin, `/chat/completions` path, non-streaming mode, and JSON-object response
+format. It exposes parsed JSON plus only `input_tokens` and `output_tokens`.
+Provider payloads, caller-selected model/provider URLs, media inputs, and
+redirects are rejected. A Worker `AbortSignal` closes the internal HTTP request;
+the adapter detects that disconnect, cancels its request context, stops waiting
+for the upstream result, and does not write a response. The underlying provider
+operation remains bounded by the smaller supplied deadline and gateway timeout.
 
 The upstream timeout defaults to 15 seconds and is bounded to 0.1-120 seconds.
 Errors expose only the shared `code`, `message`, `retryable`, and `request_id`
@@ -142,6 +154,7 @@ all `noop`. None of these checks calls Agnes.
 | `new_api_admin_token` | Bootstrap channel admin only | Each maintenance window or suspected exposure | Mount only for diff/apply, then unmount and revoke/delete when the local workflow permits |
 | `agnes_channel_key` | New API LLM/Image channels | Provider notice, compromise, or scheduled Provider-key policy | Place a unique replacement, run explicit `apply --rotate-key`, verify all-noop diff, then revoke the old key |
 | `agnes_video_api_key` | Video adapter upstream | Provider notice, compromise, or scheduled Provider-key policy | Replace with a distinct Video key, restart and verify adapter, then revoke the old key; NXT-008 owns egress |
+| `deepseek_api_key` | DeepSeek text channel only | Provider notice, compromise, or scheduled Provider-key policy | Replace the file, restart the adapter, verify synthetic replay, then revoke the old key; real runtime profile is owned by NXT-020 |
 
 Generated local files use `umask 077` and are forced to mode `0600`; the secret
 directory is mode `0700`. Runtime services receive only the files required by
