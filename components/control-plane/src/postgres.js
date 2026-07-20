@@ -556,7 +556,7 @@ export class PostgresControlPlane {
     const key = required(idempotencyKey, "idempotencyKey");
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1) throw new ValidationError("timeoutSeconds must be a positive integer");
     if (!Number.isInteger(maxRetries) || maxRetries < 0) throw new ValidationError("maxRetries must be a non-negative integer");
-    const safeInput = projectPersistableData(input);
+    const safeInput = projectTaskInput(type, input);
     await this._workspace(this.pool, actor, workspace);
     if (type === "render" && revisionId !== null) {
       const current = await this.pool.query(`
@@ -838,18 +838,38 @@ export class PostgresControlPlane {
     return task ? { taskId: task.id, workspaceId: task.workspaceId, state: task.status, updatedAt: task.updatedAt } : null;
   }
 
-  async claimTask({ workerId, leaseSeconds = 60, workspaceId = null } = {}) {
+  async claimTask({ workerId, leaseSeconds = 60, workspaceId = null, taskType = null, workerScope = false } = {}) {
     const worker = required(workerId, "workerId");
     if (!Number.isInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 3600) {
       throw new ValidationError("leaseSeconds must be between 1 and 3600");
+    }
+    if (taskType !== null && !["generation", "render", "export"].includes(taskType)) {
+      throw new ValidationError("taskType is invalid");
     }
     return this._transaction(async (client) => {
       await this._sweepExpiredTasks(client, workspaceId);
       const values = [];
       let workspacePredicate = "";
+      let taskTypePredicate = "";
+      let workerPredicate = "";
       if (workspaceId !== null) {
         values.push(required(workspaceId, "workspaceId"));
         workspacePredicate = `AND workspace_id = $${values.length}`;
+      }
+      if (taskType !== null) {
+        values.push(taskType);
+        taskTypePredicate = `AND type = $${values.length}`;
+      }
+      if (workerScope === true) {
+        values.push(worker);
+        workerPredicate = `AND EXISTS (
+          SELECT 1 FROM workspace_memberships membership
+          WHERE membership.workspace_id = tasks.workspace_id
+            AND membership.user_id = $${values.length}
+            AND membership.role = 'worker'
+        )`;
+      } else if (workerScope !== false) {
+        throw new ValidationError("workerScope is invalid");
       }
       values.push(leaseSeconds);
       const result = await client.query(`
@@ -860,6 +880,8 @@ export class PostgresControlPlane {
             AND deadline_at > now()
             AND (status = 'queued' OR lease_expires_at IS NULL OR lease_expires_at <= now())
             ${workspacePredicate}
+            ${taskTypePredicate}
+            ${workerPredicate}
           ORDER BY created_at, id
           FOR UPDATE SKIP LOCKED
           LIMIT 1
@@ -1416,6 +1438,36 @@ function projectTaskDetail(detail) {
 function projectPersistableData(value, seen = new WeakSet()) {
   const safe = sanitize(value);
   return projectSafeValue(safe, seen);
+}
+
+function projectTaskInput(type, input) {
+  if (type !== "generation") return projectPersistableData(input);
+  if (!isPlainObject(input)) return {};
+  const candidate = isPlainObject(input.providerRequest)
+    ? input.providerRequest
+    : isPlainObject(input.provider_request)
+      ? input.provider_request
+      : input;
+  const request = {};
+  for (const field of ["provider", "model", "kind", "prompt", "aspect_ratio"]) {
+    if (typeof candidate[field] === "string" && candidate[field].trim()) {
+      request[field] = redactString(candidate[field], field === "prompt" ? 4000 : 256);
+    }
+  }
+  if (Number.isInteger(candidate.duration_seconds) && candidate.duration_seconds > 0 && candidate.duration_seconds <= 3600) {
+    request.duration_seconds = candidate.duration_seconds;
+  }
+  if (Array.isArray(candidate.inputs)) {
+    request.inputs = candidate.inputs.slice(0, 32).filter(isPlainObject).map((entry) => {
+      const projected = {};
+      for (const field of ["asset_id", "kind"]) {
+        if (typeof entry[field] === "string" && entry[field].trim()) projected[field] = redactString(entry[field], 256);
+      }
+      return projected;
+    });
+  }
+  request.options = {};
+  return Object.keys(request).length > 1 ? { providerRequest: request } : {};
 }
 
 function projectSafeValue(value, seen) {

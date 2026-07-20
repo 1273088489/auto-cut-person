@@ -220,6 +220,71 @@ async function dispatch(context) {
     return sendJson(response, 200, await principalDto(principal, context.controlPlane));
   }
 
+  if (method === "POST" && url.pathname === "/internal/v1/task-leases/claim") {
+    requireSubjectType(principal, "service");
+    const body = await readJson(request, context.bodyLimitBytes);
+    validateObject(body, ["capability", "lease_seconds"], ["capability"]);
+    if (body.capability !== "generation") throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
+    const task = await context.controlPlane.claimTask({
+      workerId: principal.subject_id,
+      taskType: "generation",
+      workerScope: true,
+      leaseSeconds: body.lease_seconds === undefined ? 60 : validateInteger(body.lease_seconds, "lease_seconds", { min: 1, max: 3600 })
+    });
+    return sendJson(response, 200, task === null ? null : internalTaskLeaseDto(task));
+  }
+
+  const internalClaim = matchPath(url.pathname, "/internal/v1/workspaces/:workspaceId/task-leases/claim");
+  if (internalClaim && method === "POST") {
+    const workspaceId = validateId(internalClaim.workspaceId, "workspaceId");
+    await authorizeWorkerService(principal, workspaceId, context.controlPlane);
+    const body = await readJson(request, context.bodyLimitBytes);
+    validateObject(body, ["capability", "lease_seconds"], ["capability"]);
+    if (body.capability !== "generation") throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
+    const task = await context.controlPlane.claimTask({
+      workspaceId,
+      workerId: principal.subject_id,
+      taskType: "generation",
+      leaseSeconds: body.lease_seconds === undefined ? 60 : validateInteger(body.lease_seconds, "lease_seconds", { min: 1, max: 3600 })
+    });
+    return sendJson(response, 200, task === null ? null : internalTaskLeaseDto(task));
+  }
+
+  const internalRenew = matchPath(url.pathname, "/internal/v1/workspaces/:workspaceId/task-leases/:taskId/renew");
+  if (internalRenew && method === "POST") {
+    const workspaceId = validateId(internalRenew.workspaceId, "workspaceId");
+    await authorizeWorkerService(principal, workspaceId, context.controlPlane);
+    const body = await readJson(request, context.bodyLimitBytes);
+    validateObject(body, ["lease_token", "lease_seconds"], ["lease_token"]);
+    const lease = await context.controlPlane.renewTaskLease({
+      workspaceId,
+      taskId: validateId(internalRenew.taskId, "taskId"),
+      workerId: principal.subject_id,
+      leaseToken: validateString(body.lease_token, "lease_token", { max: 128 }),
+      leaseSeconds: body.lease_seconds === undefined ? 60 : validateInteger(body.lease_seconds, "lease_seconds", { min: 1, max: 3600 })
+    });
+    return sendJson(response, 200, { lease_token: String(lease.leaseToken), lease_expires_at: lease.leaseExpiresAt });
+  }
+
+  const internalComplete = matchPath(url.pathname, "/internal/v1/workspaces/:workspaceId/task-leases/:taskId/complete");
+  if (internalComplete && method === "POST") {
+    const workspaceId = validateId(internalComplete.workspaceId, "workspaceId");
+    await authorizeWorkerService(principal, workspaceId, context.controlPlane);
+    const body = await readJson(request, context.bodyLimitBytes);
+    validateObject(body, ["lease_token", "state", "result", "error"], ["lease_token", "state"]);
+    if (body.result !== undefined && body.error !== undefined) throw invalid("result and error cannot both be supplied");
+    const task = await context.controlPlane.completeTaskLease({
+      workspaceId,
+      taskId: validateId(internalComplete.taskId, "taskId"),
+      workerId: principal.subject_id,
+      leaseToken: validateString(body.lease_token, "lease_token", { max: 128 }),
+      state: validateEnum(body.state, "state", ["succeeded", "failed", "cancelled", "expired"]),
+      result: body.result ?? null,
+      error: body.error ?? null
+    });
+    return sendJson(response, 200, { id: task.id, workspace_id: task.workspaceId, type: task.type, state: task.status });
+  }
+
   if (method === "POST" && url.pathname === "/v1/workspaces") {
     requireSubjectType(principal, "user");
     const idempotencyKey = idempotencyHeader(request);
@@ -238,6 +303,24 @@ async function dispatch(context) {
     const workspaceId = validateId(workspacePath.workspaceId, "workspaceId");
     await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
     return sendJson(response, 200, workspaceDto(await context.controlPlane.getWorkspace(actor, workspaceId)));
+  }
+
+  const workerMembership = matchPath(url.pathname, "/internal/v1/workspaces/:workspaceId/workers/:workerId");
+  if (workerMembership && method === "PUT") {
+    const workspaceId = validateId(workerMembership.workspaceId, "workspaceId");
+    requireSubjectType(principal, "user");
+    await authorizeWorkspace(principal, workspaceId, ELEVATED_ROLES, context.controlPlane);
+    await ensureEmptyBody(request);
+    const membership = await context.controlPlane.addWorkspaceMember(actor, {
+      workspaceId,
+      userId: validateId(workerMembership.workerId, "workerId"),
+      role: "worker"
+    });
+    return sendJson(response, 200, {
+      workspace_id: membership.workspaceId,
+      subject_id: membership.userId,
+      role: membership.role
+    });
   }
 
   const projects = matchPath(url.pathname, "/v1/workspaces/:workspaceId/projects");
@@ -538,6 +621,13 @@ async function authorizeWorkspace(principal, workspaceId, allowedRoles, controlP
   if (role === "worker" || !allowedRoles.has(role)) {
     throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
   }
+}
+
+async function authorizeWorkerService(principal, workspaceId, controlPlane) {
+  requireSubjectType(principal, "service");
+  const role = await controlPlane.getWorkspaceRole(principal.subject_id, workspaceId);
+  if (role === null) throw new ApiError(404, "RESOURCE_NOT_FOUND", "Resource not found");
+  if (role !== "worker") throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
 }
 
 function requireSubjectType(principal, expected) {
@@ -861,6 +951,23 @@ function taskDto(value) {
     updated_at: value.updatedAt,
     result: value.result === undefined ? undefined : projectPublicData(value.result),
     error: value.error === undefined ? undefined : sanitizeErrorContract(value.error)
+  });
+}
+
+function internalTaskLeaseDto(value) {
+  return compact({
+    id: value.id,
+    workspace_id: value.workspaceId,
+    project_id: value.projectId,
+    revision_id: value.revisionId,
+    type: value.type,
+    input: value.input,
+    timeout_seconds: value.timeoutSeconds,
+    created_at: value.createdAt,
+    lease_owner: value.leaseOwner,
+    lease_token: String(value.leaseToken),
+    lease_expires_at: value.leaseExpiresAt,
+    state: value.status
   });
 }
 
