@@ -1,0 +1,55 @@
+name: Release Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            components/control-plane/package-lock.json
+            components/media-worker/package-lock.json
+            components/renderer/package-lock.json
+            components/web-app/package-lock.json
+            components/e2e/package-lock.json
+      - name: Install locked dependencies
+        run: |
+          for component in control-plane media-worker renderer web-app e2e; do
+            npm --prefix "components/$component" ci --ignore-scripts
+          done
+      - name: Install browser
+        run: npm --prefix components/e2e exec playwright install --with-deps chromium
+      - name: Run release gate
+        run: scripts/verify.sh
+        env:
+          CI: "1"
+          RELEASE_GATE_ARTIFACT_DIR: ${{ runner.temp }}/release-gate-artifacts
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-gate-evidence
+          path: ${{ runner.temp }}/release-gate-artifacts
+          if-no-files-found: error
+          retention-days: 14
+
+  required:
+    if: always()
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every release-gate phase
+        run: test "${{ needs.verify.result }}" = success

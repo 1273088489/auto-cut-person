@@ -36,13 +36,13 @@ function makeWorker({ polls, downloader, poll = {}, clock = () => Date.now(), sl
   let id = 0;
   const idFactory = () => `e2e-${++id}`;
   const transport = new FixtureAgnesTransport({ submission: { task_id: "task-e2e-001", video_id: "video-e2e-001" }, polls });
-  const provider = new AgnesVideoProvider({ transport, webhookSecret: "synthetic-webhook-secret" });
+  const provider = new AgnesVideoProvider({ transport, webhookSecret: "synthetic-webhook-secret", replayWindowMs: 300_000 });
   const jobs = new InMemoryJobStore({ idFactory, clock });
   const queue = new InMemoryJobQueue({ idFactory, clock, random: () => 0.5, backoff: { initialMs: 1, maxMs: 1, jitter: 0 }, maxAttempts: 2 });
   const webhookInbox = new InMemoryWebhookInbox();
   const objectStore = new InMemoryPrivateObjectStore({ idFactory });
   const worker = new MediaWorker({ provider, jobs, queue, webhookInbox, objectStore, clock, idFactory,
-    downloader: downloader ?? new FixtureDownloader(new Map([["https://provider.invalid/fixtures/video-001.mp4", { body: Buffer.from("synthetic-mp4"), contentType: "video/mp4" }]])),
+    downloader: downloader ?? new FixtureDownloader(new Map([["https://provider.invalid/fixtures/video-001.mp4", { body: Buffer.from("synthetic-mp4"), contentType: "video/mp4", probeMetadata: { probe: { streams: [{ codec_type: "video", width: 1080, height: 1920, codec_name: "h264" }], format: { duration: "5", format_name: "mp4" } }, validation: "ffprobe+decode" } }]])),
     sleep: sleep ?? (async () => {}), poll: { jitter: 0, ...poll } });
   return { worker, transport, provider, jobs, queue, webhookInbox, objectStore };
 }
@@ -72,7 +72,7 @@ test("provider replay normalizes terminal failure without leaking provider paylo
 test("retryable output failure is replayed, then succeeds exactly once", async () => {
   let attempts = 0;
   const completed = await fixture("video.poll.completed.json");
-  const { worker, objectStore } = makeWorker({ polls: [completed, completed, completed, completed], downloader: { async download() { attempts += 1; if (attempts === 1) throw new Error("synthetic download failure"); return { body: Buffer.from("synthetic-mp4"), contentType: "video/mp4" }; } }, poll: { maxAttempts: 3 } });
+  const { worker, objectStore } = makeWorker({ polls: [completed, completed, completed, completed], downloader: { async download() { attempts += 1; if (attempts === 1) throw new Error("synthetic download failure"); return { body: Buffer.from("synthetic-mp4"), contentType: "video/mp4", probeMetadata: { probe: { streams: [{ codec_type: "video", width: 1080, height: 1920, codec_name: "h264" }], format: { duration: "5", format_name: "mp4" } }, validation: "ffprobe+decode" } }; } }, poll: { maxAttempts: 3 } });
   const job = await worker.submit({ ...request, idempotency_key: "idem-e2e-retry" });
   const result = await worker.run(job.job_id);
   const context = failureScenario("components/media-worker", "video.poll.completed.json + transient download", "two downloads, one private object, succeeded", { result, attempts, objects: objectStore.objects.size });
@@ -109,11 +109,12 @@ test("duplicate submit and signed duplicate webhook are idempotent", async () =>
   await assert.rejects(() => provider.verifyWebhook(body, {}), { code: "AUTHENTICATION_FAILED" }, context("missing signature rejected", "accepted"));
   await assert.rejects(() => provider.verifyWebhook(body, { "X-Agnes-Signature": "sha256=bad" }), { code: "AUTHENTICATION_FAILED" }, context("wrong signature rejected", "accepted"));
   await assert.rejects(() => provider.verifyWebhook(Buffer.from(`${body}x`), { "X-Agnes-Signature": signature }), { code: "AUTHENTICATION_FAILED" }, context("tampered body rejected", "accepted"));
-  const accepted = await worker.handleWebhook(body, { "X-Agnes-Signature": signature });
+  const webhookHeaders = { "X-Agnes-Signature": signature, "X-Agnes-Timestamp": String(Math.floor(Date.now() / 1000)), "X-Agnes-Nonce": "synthetic-nonce-01" };
+  const accepted = await worker.handleWebhook(body, webhookHeaders);
   assert.equal(accepted.accepted, true, context("valid webhook accepted", accepted));
   assert.equal(accepted.duplicate, false, context("first webhook is not duplicate", accepted));
   assert.match(accepted.messageId, /^message_e2e-/, context("locatable queue message ID", accepted));
-  const duplicate = await worker.handleWebhook(body, { "X-Agnes-Signature": signature });
+  const duplicate = await worker.handleWebhook(body, { ...webhookHeaders, "X-Agnes-Nonce": "synthetic-nonce-02" });
   assert.deepEqual(duplicate, { accepted: false, duplicate: true }, context("second webhook deduplicated", duplicate));
   assert.equal(queue.messages.size, 1, context("one queue message", queue.messages.size));
   assert.equal(webhookInbox.get("evt-e2e-duplicate").state, "accepted", context("accepted inbox record", webhookInbox.get("evt-e2e-duplicate")));

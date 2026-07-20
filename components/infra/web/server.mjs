@@ -60,6 +60,7 @@ async function bootstrapRuntime() {
     body: { name: "Local merchant workflow" }
   });
   await emptyRequest(`/internal/v1/workspaces/${encodeURIComponent(workspace.id)}/workers/${encodeURIComponent(process.env.WORKER_SUBJECT_ID || "media-worker-local")}`, "PUT");
+  await emptyRequest(`/internal/v1/workspaces/${encodeURIComponent(workspace.id)}/workers/renderer-local`, "PUT");
   return { workspaceId: workspace.id, projectId: project.id };
 }
 

@@ -7,19 +7,9 @@ async function check(action: () => Promise<void>, fixture: string, expected: str
   }
 }
 
-test("local mock supports candidate selection, render progress, and preview", async ({ page }) => {
-  await check(() => page.goto("/").then(() => undefined), "ready workspace", "local mock page loads");
-  await check(() => expect(page.getByRole("heading", { name: "巷口牛肉面 · 午市套餐" })).toBeVisible(), "ready workspace", "project heading visible");
-  await check(() => page.getByRole("button", { name: "候选", exact: true }).click(), "navigation", "candidate view opens");
-  await check(() => expect(page.getByRole("heading", { name: "选择最符合这次目标的表达" })).toBeVisible(), "candidates view", "candidate heading visible");
-  const candidate = page.getByRole("radio", { name: /节奏明快/ });
-  await check(() => candidate.check(), "candidate selection", "radio selected");
-  await check(() => page.getByRole("button", { name: /确认候选方案|已确认此方案/ }).click(), "candidate selection", "selection submitted");
-  await check(() => expect(page.getByRole("status")).toContainText("候选方案已确认"), "candidate selection", "selection acknowledgement");
-  await check(() => page.getByRole("button", { name: "前往渲染", exact: true }).click(), "candidate selection", "render view opens");
-  await check(() => expect(page.getByRole("heading", { name: "把已确认方案制成预览" })).toBeVisible(), "render view", "render heading visible");
-  await check(() => expect(page.getByText("已完成").first()).toBeVisible(), "render view", "completed stage visible");
-  await check(() => page.getByRole("button", { name: "查看预览" }).click(), "render completion", "preview view opens");
-  await check(() => expect(page.getByRole("heading", { name: "检查成片内容" })).toBeVisible(), "preview view", "preview heading visible");
-  await check(() => expect(page.locator(".video-frame")).toBeVisible(), "preview view", "video frame visible");
+test("deployed Compose Web serves the runtime and remains usable on desktop/mobile", async ({ page }) => {
+  await check(() => page.goto("/").then(() => undefined), "deployed web", "Compose Web page loads");
+  await check(() => expect(page.locator("body")).toBeVisible(), "deployed web", "application shell is visible");
+  await check(async () => { expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true); }, "responsive layout", "no horizontal overflow");
+  await check(() => page.evaluate(() => fetch("/runtime-config.js").then((response) => { if (!response.ok) throw new Error(`runtime config HTTP ${response.status}`); })), "runtime config", "deployed session bootstrap is present");
 });

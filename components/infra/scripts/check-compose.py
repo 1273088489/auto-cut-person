@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import ipaddress
 import sys
 
 
@@ -12,7 +13,7 @@ services = document.get("services", {})
 networks = document.get("networks", {})
 
 required_services = {
-    "postgres", "redis", "minio", "minio-init", "new-api-postgres", "egress-proxy",
+    "postgres", "redis", "minio", "minio-init", "object-gateway", "new-api-postgres", "egress-proxy",
     "new-api", "gateway-adapter", "control-plane", "media-worker", "renderer", "web",
     "synthetic-provider"
 }
@@ -49,6 +50,13 @@ for name in ("control-plane", "media-worker", "renderer", "web"):
     if not service.get("healthcheck", {}).get("test"):
         fail(f"{name} must publish a container health contract")
 
+renderer = services.get("renderer", {})
+renderer_entrypoint = " ".join(str(value) for value in renderer.get("entrypoint", []))
+if "src/runtime.js" not in renderer_entrypoint or "idle" in renderer_entrypoint:
+    fail("renderer must run the lease-backed runtime, not an idle placeholder")
+if renderer.get("environment", {}).get("CONTROL_PLANE_SERVICE_TOKEN_FILE") != "/run/secrets/control_plane_renderer_token":
+    fail("renderer must use its dedicated Control Plane service identity")
+
 for name in ("control-plane", "media-worker", "web"):
     test = " ".join(str(value) for value in services[name].get("healthcheck", {}).get("test", []))
     if "/readyz" not in test:
@@ -83,10 +91,21 @@ if not synthetic.get("read_only") or "ALL" not in synthetic.get("cap_drop", []):
     fail("synthetic-provider must be read-only with all capabilities dropped")
 if synthetic.get("ports"):
     fail("synthetic-provider must not publish a host port")
-if synthetic.get("networks", {}).get("synthetic-provider-net", {}).get("ipv4_address") != "11.254.0.10":
-    fail("synthetic-provider test address drifted")
-if services.get("media-worker", {}).get("extra_hosts") != ["provider.invalid=11.254.0.10"]:
+synthetic_ip = synthetic.get("networks", {}).get("synthetic-provider-net", {}).get("ipv4_address")
+try:
+    parsed_synthetic_ip = ipaddress.ip_address(synthetic_ip)
+except ValueError:
+    fail("synthetic-provider test address is invalid")
+if parsed_synthetic_ip.is_private or parsed_synthetic_ip.is_loopback or parsed_synthetic_ip.is_reserved:
+    fail("synthetic-provider test address must remain outside private and special-use ranges")
+if services.get("media-worker", {}).get("extra_hosts") != [f"provider.invalid={synthetic_ip}"]:
     fail("media-worker synthetic DNS preflight mapping drifted")
+subnet = networks.get("synthetic-provider-net", {}).get("ipam", {}).get("config", [{}])[0].get("subnet")
+try:
+    if parsed_synthetic_ip not in ipaddress.ip_network(subnet, strict=False):
+        fail("synthetic-provider address is outside its isolated subnet")
+except ValueError:
+    fail("synthetic-provider subnet is invalid")
 
 database_aliases = services.get("new-api-postgres", {}).get("networks", {}).get("gateway-internal", {}).get("aliases", [])
 if "new-api-db" not in database_aliases:

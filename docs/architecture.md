@@ -164,3 +164,13 @@ Start with the modular boundaries above. Extract a service only when it needs
 independent scaling, ownership, or deployment. New providers must implement the
 same contract and fixture tests; they must not add provider-specific branches
 to the web application.
+
+## NXT-013 runtime closure
+
+The release-gate runtime extends this topology with an S3-compatible object
+store signer, a renderer lease capability, and durable render receipts. Control
+Plane-issued upload/download URLs are short-lived SigV4 URLs; upload completion
+uses object-store HEAD facts rather than browser declarations. A renderer lease
+is fenced by workspace, revision, deadline, owner, and token. Only a verified
+output object can create the preview asset and render receipt that unlock the
+approval/export gate. See [ADR-013](decisions/ADR-013-release-gate.md).

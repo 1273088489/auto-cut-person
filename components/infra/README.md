@@ -17,9 +17,11 @@ Primary owner: `devops-automator`.
 - `egress-proxy` is the only service on non-internal `egress-uplink`. New API,
   the adapter, and Worker cannot route directly to public addresses.
 - Runtime credentials live in ignored mode-0600 files under
-  `.runtime/secrets`. The registered New API relay token is deliberately not
-  generated. Provider keys and private proxy values never belong in `.env`,
-  Compose output, logs, fixtures, Git, or task evidence.
+  `.runtime/secrets`. Bootstrap creates a mock-only New API token so the local
+  synthetic/CI composition has a file-backed credential, but that token is not
+  registered with New API and is not relay-readiness evidence. Provider keys
+  and private proxy values never belong in `.env`, Compose output, logs,
+  fixtures, Git, or task evidence.
 - Containers use bounded `json-file` logging. Health checks do not interpolate
   credential values.
 - `minio-init` is the only container that receives the MinIO root identity. It
@@ -59,11 +61,15 @@ docker compose --env-file .env --profile gateway up -d --wait
 ```
 
 Only the adapter is published, on `127.0.0.1:3080` by default. Raw New API has
-no host port. `bootstrap.sh` does not generate `new_api_gateway_token`, because
-an unregistered relay token would make readiness misleading. A local New API
-operator must install a registered relay token as
-`SECRETS_DIR/new_api_gateway_token` with mode `0600`. Do not initialize real
-Agnes channels or replace the reserved `.invalid` Provider URL for this task.
+no host port. `bootstrap.sh` generates `new_api_gateway_token` only as a
+mock-only local file; it is not registered with New API and must not be
+described as relay readiness. A local New API operator must replace it with a
+registered relay token at `SECRETS_DIR/new_api_gateway_token` with mode `0600`
+before exercising New API relay operations. The Compose file-backed renderer
+token is the sole mode-0644 exception because the renderer runs as fixed UID
+10001; its parent temporary secrets directory remains mode 0700. Do not
+initialize real Agnes channels or replace the reserved `.invalid` Provider URL
+for this task.
 If `.env` predates NXT-008, move it aside or regenerate it with
 `scripts/bootstrap.sh` after reviewing its location; an old `NEW_API_IMAGE`
 override can supersede the reviewed digest. Do not print or copy old credential

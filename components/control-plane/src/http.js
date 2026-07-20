@@ -224,10 +224,10 @@ async function dispatch(context) {
     requireSubjectType(principal, "service");
     const body = await readJson(request, context.bodyLimitBytes);
     validateObject(body, ["capability", "lease_seconds"], ["capability"]);
-    if (body.capability !== "generation") throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
+    if (!capabilityAllowed(principal, body.capability)) throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
     const task = await context.controlPlane.claimTask({
       workerId: principal.subject_id,
-      taskType: "generation",
+      taskType: body.capability,
       workerScope: true,
       leaseSeconds: body.lease_seconds === undefined ? 60 : validateInteger(body.lease_seconds, "lease_seconds", { min: 1, max: 3600 })
     });
@@ -240,11 +240,11 @@ async function dispatch(context) {
     await authorizeWorkerService(principal, workspaceId, context.controlPlane);
     const body = await readJson(request, context.bodyLimitBytes);
     validateObject(body, ["capability", "lease_seconds"], ["capability"]);
-    if (body.capability !== "generation") throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
+    if (!capabilityAllowed(principal, body.capability)) throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
     const task = await context.controlPlane.claimTask({
       workspaceId,
       workerId: principal.subject_id,
-      taskType: "generation",
+      taskType: body.capability,
       leaseSeconds: body.lease_seconds === undefined ? 60 : validateInteger(body.lease_seconds, "lease_seconds", { min: 1, max: 3600 })
     });
     return sendJson(response, 200, task === null ? null : internalTaskLeaseDto(task));
@@ -630,6 +630,15 @@ async function authorizeWorkerService(principal, workspaceId, controlPlane) {
   if (role !== "worker") throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
 }
 
+function capabilityAllowed(principal, capability) {
+  if (!["generation", "render", "export"].includes(capability)) return false;
+  const scopes = principal.memberships.flatMap((membership) => membership.scopes ?? []);
+  if (scopes.length > 0) return scopes.includes(`task:${capability}`) || scopes.includes(capability);
+  if (capability === "render") return principal.subject_id === "renderer-local";
+  if (capability === "export") return principal.subject_id === "export-worker-local";
+  return principal.subject_id !== "renderer-local" && principal.subject_id !== "export-worker-local";
+}
+
 function requireSubjectType(principal, expected) {
   if (principal.subject_type !== expected) throw new ApiError(403, "PERMISSION_DENIED", "Permission denied");
 }
@@ -962,6 +971,17 @@ function internalTaskLeaseDto(value) {
     revision_id: value.revisionId,
     type: value.type,
     input: value.input,
+    render_descriptor: value.renderDescriptor ? {
+      revision_id: value.renderDescriptor.revisionId,
+      manifest: projectPublicData(value.renderDescriptor.manifest),
+      source_asset_id: value.renderDescriptor.sourceAssetId,
+      source_object_key: value.renderDescriptor.sourceObjectKey,
+      source_url: value.renderDescriptor.sourceUrl,
+      source_content_type: value.renderDescriptor.sourceContentType,
+      source_byte_size: value.renderDescriptor.sourceByteSize,
+      output_object_key: value.renderDescriptor.outputObjectKey,
+      output_upload_url: value.renderDescriptor.outputUploadUrl
+    } : undefined,
     timeout_seconds: value.timeoutSeconds,
     created_at: value.createdAt,
     lease_owner: value.leaseOwner,

@@ -36,7 +36,8 @@ export class FixtureDownloader {
     if (response instanceof Error) throw response;
     return {
       body: Buffer.from(response.body),
-      contentType: response.contentType ?? "application/octet-stream"
+      contentType: response.contentType ?? "application/octet-stream",
+      ...(response.probeMetadata ? { probeMetadata: structuredClone(response.probeMetadata) } : {})
     };
   }
 }

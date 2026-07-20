@@ -27,6 +27,10 @@ const project = await request(`/v1/workspaces/${encodeURIComponent(workspace.id)
 await request(`/internal/v1/workspaces/${encodeURIComponent(workspace.id)}/workers/media-worker-local`, {
   method: "PUT"
 });
+await request(`/internal/v1/workspaces/${encodeURIComponent(workspace.id)}/workers/renderer-local`, {
+  method: "PUT",
+  token
+});
 const revision = await request(`/v1/workspaces/${encodeURIComponent(workspace.id)}/projects/${encodeURIComponent(project.id)}/revisions`, {
   method: "POST",
   idempotencyKey: `nxt012-merchant-revision-${runId}`,

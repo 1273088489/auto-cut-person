@@ -339,7 +339,10 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     async startRender(candidateId) {
       if (state.selected !== candidateId) throw new ControlPlaneApiError("请先确认候选方案", "request");
       const revision = state.revision ?? await createRevision();
-      const task = await request<HttpTask>(path("/tasks"), { method: "POST", body: JSON.stringify({ type: "render", project_id: state.project?.id, revision_id: revision.id, input: {} }) }, true);
+      const readySource = [...(await request<{ items: HttpAsset[] }>(path("/assets"))).items]
+        .find((asset) => asset.project_id === state.project?.id && asset.status === "ready" && ["video", "image"].includes(asset.kind));
+      if (!readySource) throw new ControlPlaneApiError("请先上传并确认可用素材", "request");
+      const task = await request<HttpTask>(path("/tasks"), { method: "POST", body: JSON.stringify({ type: "render", project_id: state.project?.id, revision_id: revision.id, input: { source_asset_id: readySource.id, profile: "vertical" } }) }, true);
       return taskToRender(task);
     },
     async retryRender() {

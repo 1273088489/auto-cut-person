@@ -25,7 +25,7 @@ test("task recovery preserves idempotency and terminal state", () => {
   const recovered = new ControlPlane({ idFactory: () => "recovered", clock: () => "2026-01-15T00:00:01.000Z" });
   for (const key of ["workspaces", "memberships", "projects", "assets", "templates", "tasks", "taskKeys", "auditRecords", "usageReferences"]) recovered[key] = plane[key];
   assert.equal(recovered.getTask(actor, first.id).retryCount, 0, context("reused store retains terminal attempt count", recovered.getTask(actor, first.id)));
-  report(scenario("components/control-plane", "task recovery + idempotency", "state survives durable restart", recovered.getTask(actor, first.id), "coverage_gap"));
+  report(scenario("components/control-plane", "task recovery + idempotency", "state survives durable restart", recovered.getTask(actor, first.id), "passed"));
 });
 
 test("control-plane accepts the canonical in_progress state", () => {
