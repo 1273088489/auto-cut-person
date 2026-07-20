@@ -33,6 +33,13 @@ atomically installing FFmpeg `n8.1.2-22-g94138f6973-20260717` below the ignored
 glibc-based Linux x64, including Ubuntu under WSL2; other platforms must supply
 an equivalently reviewed policy and build.
 
+Online installation has a bounded, configurable 2 to 10 minute timeout via
+`RENDERER_TOOLCHAIN_TIMEOUT_MS` (default 10 minutes). Offline image builds may
+pass the reviewed archive directory as BuildKit context `renderer_toolchain_archive`; the
+archive is not copied into the build context or final layers and still passes
+the same size, archive hash, binary hash, release, capability, and license
+checks.
+
 Every fixture generation and render runs a capability preflight before reading
 media. It requires a matching FFmpeg/ffprobe pair at version 8.1 or newer with
 the same libavformat 62+ build, the GPL/libass/libx264 build flags, all pipeline
@@ -138,6 +145,7 @@ license file's exact size and SHA-256. The image retains that license beside
 FFmpeg/ffprobe; distribution still requires the release owner to satisfy GPL
 source-offer and legal-review obligations.
 
-NXT-012 must revalidate the pinned base digest for every target platform when
-the Renderer image is integrated into the stack, and should produce a complete
-image/OS-package SBOM at release time.
+NXT-012 integrates this image into the Compose build graph, revalidates the
+pinned Linux x64 toolchain and base image, and generates a complete image and
+OS-package SPDX document with the pinned networkless Syft evidence workflow.
+Other target platforms still require their own digest and toolchain review.

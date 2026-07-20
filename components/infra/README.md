@@ -22,6 +22,9 @@ Primary owner: `devops-automator`.
   Compose output, logs, fixtures, Git, or task evidence.
 - Containers use bounded `json-file` logging. Health checks do not interpolate
   credential values.
+- `minio-init` is the only container that receives the MinIO root identity. It
+  creates a Worker identity limited to `workspaces/*/provider-results/*`; no
+  root object-store credential is mounted into an application container.
 
 ## Bootstrap and dependencies
 
@@ -66,14 +69,40 @@ If `.env` predates NXT-008, move it aside or regenerate it with
 override can supersede the reviewed digest. Do not print or copy old credential
 values while doing so.
 
-The `application` profile selects local control-plane and media-worker images,
-orders PostgreSQL/Redis/MinIO/proxy health, and keeps the control plane away from
-gateway and egress networks:
+The `application` profile builds Control Plane, Media Worker, Renderer, and Web,
+orders PostgreSQL/Redis/MinIO/proxy health, and keeps the Control Plane away from
+gateway and egress networks. Web creates only a synthetic local workspace and
+uses a local same-origin Control Plane proxy.
 
 ```sh
 docker compose --env-file .env \
   --profile gateway --profile application config --quiet
+docker compose --env-file .env \
+  --profile gateway --profile application build
+docker compose --env-file .env \
+  --profile gateway --profile application up -d --wait
 ```
+
+The Compose build graph makes Renderer a prerequisite for Media Worker, so a
+clean daemon builds the pinned Renderer toolchain before copying FFmpeg into the
+Worker image. `RENDERER_TOOLCHAIN_DIR` may point at an already verified local
+archive directory; the example file leaves it blank and `bootstrap.sh` supplies
+the runtime default. Keep `/readyz` as the readiness contract: do not replace
+it with a liveness probe. Web's browser token is synthetic local state and must
+never be replaced with a real token or copied to a production deployment.
+
+After a registered local New API relay token is installed, the isolated
+`synthetic` profile proves the complete generation path without a real Provider:
+
+```sh
+./scripts/merchant-flow.sh
+```
+
+The fixture Provider has no host port or uplink. The check covers New API token
+registration, `queued -> in_progress -> succeeded`, TLS proxy download, FFmpeg
+validation, bucket-scoped private persistence and receipt evidence, Gateway PID
+1 privilege drop, and Worker readiness recovery when Gateway, Control Plane,
+or MinIO is stopped and restored.
 
 ## Controlled HTTPS egress
 
@@ -144,9 +173,12 @@ Create a logical local backup while dependencies are healthy:
 ./scripts/backup.sh .runtime/backups/manual
 ```
 
-It includes PostgreSQL, Redis, the private bucket, checksums, and optional New
-API PostgreSQL. It excludes `.env`, secrets, and the adapter SQLite idempotency
-volume. Backup is sequential, not a cross-store point-in-time snapshot.
+The command first stops Web, Renderer, Control Plane, Worker, New API, and the
+Gateway adapter, then verifies that no writer is running, restarting, or paused.
+It includes PostgreSQL, Redis, the private bucket, checksums, image references,
+quiesce evidence, and optional New API PostgreSQL. It excludes `.env`, secrets,
+and the adapter SQLite idempotency volume. The stores are captured sequentially
+after the writer fence; this is not an online point-in-time snapshot.
 
 Restore requires an explicit local confirmation:
 
@@ -154,9 +186,14 @@ Restore requires an explicit local confirmation:
 ./scripts/restore.sh .runtime/backups/manual --confirm
 ```
 
-Restore verifies checksums/project/bucket, blocks application writers before
-changing any data, and blocks New API/adapter writers before restoring an
-optional gateway dump. It never enables shell tracing or prints passwords.
+Restore verifies checksums/project/bucket/manifest format, quiesces writers, and
+recreates PostgreSQL's `public` schema before `pg_restore`. It clears Redis,
+restores the RDB into a regenerated AOF, and mirrors MinIO with `--remove` so
+mutation-only data cannot survive. An optional New API dump receives the same
+clean-schema treatment. Writers remain stopped after restore. Because this is
+destructive to the named local target, `--confirm` is mandatory; a failed target
+must be discarded and restored again rather than used partially. The script
+never enables shell tracing or prints passwords.
 
 ## Verification
 
@@ -176,14 +213,35 @@ the daemon are available:
 The runtime check uses a unique project, synthetic records, random host ports,
 and trap cleanup. Before Docker startup it runs a socket-level, self-signed TLS
 mock through the proxy; the fixture uses an injected public DNS answer and a
-local socket connector, so it makes no external connection. The Docker phase
-does not start gateway/application profiles or call a Provider.
+local socket connector, so it makes no external connection. After recovery it
+starts the built Control Plane and Web images, verifies durable readiness,
+non-root UIDs, and the synthetic workspace/project runtime configuration. It
+does not start Gateway, Worker, or Renderer and never calls a Provider.
+
+After all images are locally available, export actual image inspect, digest,
+SPDX SBOM, and checksum evidence without inspecting container environments:
+
+```sh
+./scripts/image-evidence.sh .runtime/evidence/images
+```
+
+This command saves each resolved image to a temporary local archive and scans it
+with the pinned Syft container in a networkless, read-only, capability-free
+runtime. It does not mount the Docker socket into the scanner and does not
+depend on a Docker SBOM plugin. Evidence includes all gateway, application, and
+synthetic-profile images and fails if an image or valid SPDX document is missing.
 
 ## Known limits
 
 Official dependency images need initialization-time filesystem/user behavior,
 so their capabilities are not blindly dropped. PostgreSQL, Redis, and MinIO
 remain release-tag pinned rather than digest pinned. Docker administrators are
-inside the local credential trust boundary. Worker proxy-aware download wiring
-and an actual container egress HTTPS smoke remain required before claiming full
-Gateway/Worker runtime reachability.
+inside the local credential trust boundary. Adapter SQLite and Renderer work
+volumes are outside the business backup and must be discarded/rebuilt after a
+gateway/application recovery. The checked-out NXT-012 stack has verified
+full-stack readiness, but each new environment still requires a trusted Worker
+runtime composition and a locally registered New API relay token; bootstrap does
+not generate placeholder credentials. The stack also has verified Renderer
+toolchain input, synthetic merchant flow, and plugin-independent SBOM
+generation; none may be replaced by a liveness probe, placeholder token,
+tag-only image, or unexecuted evidence.

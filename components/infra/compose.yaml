@@ -45,11 +45,13 @@ services:
           cat /run/secrets/redis_password
           printf '\n'
         } > /tmp/redis.conf
-        exec redis-server /tmp/redis.conf
+        chown redis:redis /tmp/redis.conf
+        chmod 600 /tmp/redis.conf
+        exec /usr/local/bin/docker-entrypoint.sh redis-server /tmp/redis.conf
     secrets:
       - redis_password
     tmpfs:
-      - /tmp:size=1m,mode=0700
+      - /tmp:size=1m,mode=0700,uid=999,gid=1000
     volumes:
       - redis-data:/data
     networks:
@@ -87,6 +89,7 @@ services:
 
   minio-init:
     image: ${MINIO_MC_IMAGE:-minio/mc:RELEASE.2024-08-26T10-49-58Z}
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     depends_on:
       minio:
         condition: service_healthy
@@ -95,16 +98,44 @@ services:
       MC_CONFIG_DIR: /tmp/mc
     command:
       - |
+        bucket=${OBJECT_BUCKET:-autocut}
+        case "$$bucket" in *[!a-z0-9.-]*) echo 'Invalid object bucket name' >&2; exit 2;; esac
         user="$$(cat /run/secrets/minio_root_user)"
         password="$$(cat /run/secrets/minio_root_password)"
         mc alias set local http://minio:9000 "$$user" "$$password" >/dev/null
-        mc mb --ignore-existing local/${OBJECT_BUCKET:-autocut} >/dev/null
-        mc anonymous set none local/${OBJECT_BUCKET:-autocut} >/dev/null
+        mc mb --ignore-existing "local/$$bucket" >/dev/null
+        mc anonymous set none "local/$$bucket" >/dev/null
+        while IFS= read -r line; do
+          case "$$line" in
+            *__BUCKET__*)
+              prefix=$${line%%__BUCKET__*}
+              suffix=$${line#*__BUCKET__}
+              printf '%s%s%s\n' "$$prefix" "$$bucket" "$$suffix"
+              ;;
+            *) printf '%s\n' "$$line" ;;
+          esac
+        done < /run/policies/worker-policy.json > /tmp/worker-policy.json
+        access_key="$$(cat /run/secrets/object_store_worker_access_key)"
+        policy_exists=false
+        if mc admin policy info local autocut-worker >/dev/null 2>&1; then policy_exists=true; fi
+        if mc admin user info local "$$access_key" >/dev/null 2>&1; then
+          if [ "$$policy_exists" = true ]; then mc admin policy detach local autocut-worker --user "$$access_key" >/dev/null; fi
+          mc admin user remove local "$$access_key" >/dev/null
+        fi
+        if [ "$$policy_exists" = true ]; then mc admin policy remove local autocut-worker >/dev/null; fi
+        mc admin policy create local autocut-worker /tmp/worker-policy.json >/dev/null
+        mc admin user add local "$$access_key" "$$(cat /run/secrets/object_store_worker_secret_key)" >/dev/null
+        mc admin policy attach local autocut-worker --user "$$access_key" >/dev/null
     secrets:
       - minio_root_user
       - minio_root_password
+      - object_store_worker_access_key
+      - object_store_worker_secret_key
+    volumes:
+      - ./minio/worker-policy.json:/run/policies/worker-policy.json:ro
     tmpfs:
-      - /tmp:size=1m,mode=0700
+      - /tmp:size=1m,mode=0700,uid=${LOCAL_UID:-1000},gid=${LOCAL_GID:-1000}
+    read_only: true
     networks:
       - app-internal
     restart: "no"
@@ -151,6 +182,7 @@ services:
     networks:
       - gateway-upstream
       - egress-control
+      - synthetic-provider-net
       - egress-uplink
     cap_drop:
       - ALL
@@ -165,7 +197,8 @@ services:
     <<: *service-defaults
     profiles: ["gateway"]
     image: ${NEW_API_IMAGE:-calciumion/new-api:v0.8.4.2@sha256:12c9737a7359a6f275b8b1c019bdb1f90f206bb85f8d74004efa4a7effe332ea}
-    user: "65532:65532"
+    # Compose file secrets are host bind mounts; run as the local non-root owner.
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     entrypoint: ["/bin/sh", "/opt/auto-cut/new-api-entrypoint.sh"]
     command: ["--log-dir", "/tmp/new-api-logs"]
     depends_on:
@@ -189,7 +222,7 @@ services:
     volumes:
       - ../new-api-gateway/scripts/new-api-entrypoint.sh:/opt/auto-cut/new-api-entrypoint.sh:ro
     tmpfs:
-      - /tmp:size=64m,mode=0700,uid=65532,gid=65532
+      - /tmp:size=64m,mode=0700,uid=${LOCAL_UID:-1000},gid=${LOCAL_GID:-1000}
     read_only: true
     networks:
       - gateway-internal
@@ -215,16 +248,21 @@ services:
         condition: service_healthy
       egress-proxy:
         condition: service_healthy
+      synthetic-provider:
+        condition: service_healthy
+        required: false
     environment:
       GATEWAY_HOST: 0.0.0.0
       GATEWAY_PORT: 8080
       GATEWAY_STATE_DB: /var/lib/auto-cut-gateway/runtime.sqlite3
       GATEWAY_UPSTREAM_TIMEOUT_SECONDS: ${GATEWAY_UPSTREAM_TIMEOUT_SECONDS:-15}
+      AUTOCUT_COPY_SECRET_FILE_VARS: WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE
       WORKER_GATEWAY_TOKEN_FILE: /run/secrets/worker_gateway_token
       NEW_API_GATEWAY_TOKEN_FILE: /run/secrets/new_api_gateway_token
       AGNES_VIDEO_API_KEY_FILE: /run/secrets/agnes_video_api_key
       NEW_API_UPSTREAM_BASE_URL: http://new-api:3000
       AGNES_VIDEO_BASE_URL: ${AGNES_VIDEO_BASE_URL:-https://provider.invalid}
+      SSL_CERT_FILE: /run/secrets/synthetic_provider_ca
       HTTPS_PROXY: http://egress-proxy:3128
       https_proxy: http://egress-proxy:3128
       NO_PROXY: 127.0.0.1,localhost,new-api
@@ -233,10 +271,12 @@ services:
       - worker_gateway_token
       - new_api_gateway_token
       - agnes_video_api_key
+      - synthetic_provider_ca
     volumes:
       - gateway-adapter-state:/var/lib/auto-cut-gateway
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=65532,gid=65532
+      - /run/auto-cut-secrets:size=64k,mode=0700,uid=0,gid=0
     read_only: true
     ports:
       - "127.0.0.1:${GATEWAY_ADAPTER_PORT:-3080}:8080"
@@ -245,6 +285,11 @@ services:
       - gateway-access
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - SETGID
+      - SETUID
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=2).read()"]
       interval: 10s
@@ -255,6 +300,9 @@ services:
   control-plane:
     <<: *service-defaults
     profiles: ["application"]
+    build:
+      context: ../..
+      dockerfile: components/control-plane/Dockerfile
     image: ${CONTROL_PLANE_IMAGE:-auto-cut/control-plane:local}
     depends_on:
       postgres:
@@ -263,15 +311,42 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${AUTOCUT_DB_NAME:-autocut}
+      PGUSER: ${AUTOCUT_DB_USER:-autocut}
+      PGPASSWORD_FILE: /run/secrets/postgres_password
+      CONTROL_PLANE_AUTH_FILE: /run/secrets/control_plane_auth
+      SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-10000}
+    secrets:
+      - postgres_password
+      - control_plane_auth
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=1000,gid=1000
+    read_only: true
     networks:
       - app-internal
     cap_drop:
       - ALL
+    ports:
+      - "127.0.0.1:${CONTROL_PLANE_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
 
   media-worker:
     <<: *service-defaults
     profiles: ["application"]
     image: ${MEDIA_WORKER_IMAGE:-auto-cut/media-worker:local}
+    build:
+      context: ../..
+      dockerfile: components/media-worker/Dockerfile
+      additional_contexts:
+        renderer_toolchain: service:renderer
     depends_on:
       postgres:
         condition: service_healthy
@@ -285,16 +360,163 @@ services:
         condition: service_healthy
         required: false
     environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${AUTOCUT_DB_NAME:-autocut}
+      PGUSER: ${AUTOCUT_DB_USER:-autocut}
+      PGPASSWORD_FILE: /run/secrets/postgres_password
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      WORKER_ID: ${WORKER_ID:-media-worker-local}
+      WORKER_RUNTIME_MODE: production
+      CONTROL_PLANE_BASE_URL: http://control-plane:3000
+      CONTROL_PLANE_SERVICE_TOKEN_FILE: /run/secrets/control_plane_worker_token
+      GATEWAY_BASE_URL: http://gateway-adapter:8080
+      WORKER_GATEWAY_TOKEN_FILE: /run/secrets/worker_gateway_token
+      AGNES_WEBHOOK_SECRET_FILE: /run/secrets/agnes_webhook_secret
+      OBJECT_STORE_ENDPOINT: http://minio:9000
+      OBJECT_STORE_ACCESS_KEY_FILE: /run/secrets/object_store_worker_access_key
+      OBJECT_STORE_SECRET_KEY_FILE: /run/secrets/object_store_worker_secret_key
+      OBJECT_BUCKET: ${OBJECT_BUCKET:-autocut}
+      ALLOW_INTERNAL_HTTP: "true"
+      NODE_EXTRA_CA_CERTS: /run/secrets/synthetic_provider_ca
       HTTPS_PROXY: http://egress-proxy:3128
       https_proxy: http://egress-proxy:3128
       NO_PROXY: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
       no_proxy: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
+    extra_hosts:
+      - "provider.invalid=11.254.0.10"
+    secrets:
+      - postgres_password
+      - redis_password
+      - control_plane_worker_token
+      - worker_gateway_token
+      - agnes_webhook_secret
+      - object_store_worker_access_key
+      - object_store_worker_secret_key
+      - synthetic_provider_ca
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=1000,gid=1000
+    read_only: true
     networks:
       - app-internal
       - gateway-access
       - egress-control
     cap_drop:
       - ALL
+    ports:
+      - "127.0.0.1:${MEDIA_WORKER_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/readyz').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  renderer:
+    <<: *service-defaults
+    profiles: ["application"]
+    build:
+      context: ../renderer
+      dockerfile: Dockerfile
+      additional_contexts:
+        renderer_toolchain_archive: ${RENDERER_TOOLCHAIN_DIR:-.runtime/toolchains}
+    image: ${RENDERER_IMAGE:-auto-cut/renderer:local}
+    entrypoint: ["node", "/opt/auto-cut/renderer-idle.mjs"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10001,gid=10001
+    volumes:
+      - renderer-work:/work
+      - ./renderer/idle.mjs:/opt/auto-cut/renderer-idle.mjs:ro
+    networks:
+      - app-internal
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "/opt/renderer/scripts/container-healthcheck.js"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  synthetic-provider:
+    <<: *service-defaults
+    profiles: ["synthetic"]
+    build:
+      context: ../..
+      dockerfile: components/infra/synthetic-provider/Dockerfile
+    image: ${SYNTHETIC_PROVIDER_IMAGE:-auto-cut/synthetic-provider:local}
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    environment:
+      SYNTHETIC_PROVIDER_HOST: 0.0.0.0
+      SYNTHETIC_PROVIDER_PORT: 443
+      SYNTHETIC_PROVIDER_RESULT_ORIGIN: https://provider.invalid
+      SYNTHETIC_PROVIDER_CERT_FILE: /run/secrets/synthetic_provider_cert
+      SYNTHETIC_PROVIDER_KEY_FILE: /run/secrets/synthetic_provider_key
+      SYNTHETIC_PROVIDER_TOKEN_FILE: /run/secrets/agnes_video_api_key
+      NODE_EXTRA_CA_CERTS: /run/secrets/synthetic_provider_ca
+    secrets:
+      - synthetic_provider_ca
+      - synthetic_provider_cert
+      - synthetic_provider_key
+      - agnes_video_api_key
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=0700,uid=${LOCAL_UID:-1000},gid=${LOCAL_GID:-1000}
+    networks:
+      synthetic-provider-net:
+        ipv4_address: 11.254.0.10
+        aliases:
+          - provider.invalid
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('https://provider.invalid/health/live').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  web:
+    <<: *service-defaults
+    profiles: ["application"]
+    build:
+      context: ../..
+      dockerfile: components/infra/web/Dockerfile
+    image: ${WEB_IMAGE:-auto-cut/web:local}
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    depends_on:
+      control-plane:
+        condition: service_healthy
+      renderer:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4173
+      CONTROL_PLANE_UPSTREAM: http://control-plane:3000
+      WEB_SESSION_TOKEN_FILE: /run/secrets/web_session_token
+    secrets:
+      - web_session_token
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=${LOCAL_UID:-1000},gid=${LOCAL_GID:-1000}
+    read_only: true
+    ports:
+      - "127.0.0.1:${WEB_PORT:-4173}:4173"
+    networks:
+      - app-internal
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4173/readyz').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
 networks:
   app-internal:
@@ -312,6 +534,12 @@ networks:
   egress-control:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-egress-control
     internal: true
+  synthetic-provider-net:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-synthetic-provider
+    internal: true
+    ipam:
+      config:
+        - subnet: 11.254.0.0/24
   egress-uplink:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-egress-uplink
 
@@ -326,6 +554,8 @@ volumes:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-new-api-postgres-data
   gateway-adapter-state:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-gateway-adapter-state
+  renderer-work:
+    name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-renderer-work
 
 secrets:
   postgres_password:
@@ -336,13 +566,31 @@ secrets:
     file: ${SECRETS_DIR:-.runtime/secrets}/minio_root_user
   minio_root_password:
     file: ${SECRETS_DIR:-.runtime/secrets}/minio_root_password
+  object_store_worker_access_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/object_store_worker_access_key
+  object_store_worker_secret_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/object_store_worker_secret_key
+  control_plane_auth:
+    file: ${SECRETS_DIR:-.runtime/secrets}/control_plane_auth.json
+  web_session_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/web_session_token
   new_api_db_password:
     file: ${SECRETS_DIR:-.runtime/secrets}/new_api_db_password
   new_api_session_secret:
     file: ${SECRETS_DIR:-.runtime/secrets}/new_api_session_secret
   worker_gateway_token:
     file: ${SECRETS_DIR:-.runtime/secrets}/worker_gateway_token
+  control_plane_worker_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/control_plane_worker_token
+  agnes_webhook_secret:
+    file: ${SECRETS_DIR:-.runtime/secrets}/agnes_webhook_secret
   new_api_gateway_token:
     file: ${SECRETS_DIR:-.runtime/secrets}/new_api_gateway_token
   agnes_video_api_key:
     file: ${SECRETS_DIR:-.runtime/secrets}/agnes_video_api_key
+  synthetic_provider_ca:
+    file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_ca.pem
+  synthetic_provider_cert:
+    file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_cert.pem
+  synthetic_provider_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_key.pem

@@ -34,6 +34,8 @@ compose() {
   docker compose --env-file "$env_file" -f "$compose_file" "$@"
 }
 
+ENV_FILE="$env_file" "$component_dir/scripts/quiesce.sh"
+
 running_services=$(compose ps --status running --services)
 for service in postgres redis minio; do
   case "
@@ -54,9 +56,9 @@ compose exec -T postgres pg_dump \
   --no-acl > "$destination/postgres.dump"
 
 compose exec -T redis sh -ec \
-  'REDISCLI_AUTH=$(cat /run/secrets/redis_password); export REDISCLI_AUTH; redis-cli --rdb /tmp/auto-cut-backup.rdb >/dev/null'
-compose cp redis:/tmp/auto-cut-backup.rdb "$destination/redis.rdb" >/dev/null
-compose exec -T redis rm -f /tmp/auto-cut-backup.rdb
+  'REDISCLI_AUTH=$(cat /run/secrets/redis_password); export REDISCLI_AUTH; redis-cli --rdb /data/auto-cut-backup.rdb >/dev/null'
+compose cp redis:/data/auto-cut-backup.rdb "$destination/redis.rdb" >/dev/null
+compose exec -T redis rm -f /data/auto-cut-backup.rdb
 
 compose run --rm --no-deps \
   --volume "$destination/minio:/backup" \
@@ -83,10 +85,20 @@ new-api-postgres
 esac
 
 {
-  printf 'format_version=1\n'
+  printf 'format_version=2\n'
   printf 'created_at_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf 'compose_project=%s\n' "$COMPOSE_PROJECT_NAME"
   printf 'object_bucket=%s\n' "${OBJECT_BUCKET:-autocut}"
+  printf 'writers_quiesced=true\n'
+  printf 'postgres_image=%s\n' "${POSTGRES_IMAGE:-postgres:16.4-alpine3.20}"
+  printf 'redis_image=%s\n' "${REDIS_IMAGE:-redis:7.4.0-alpine3.20}"
+  printf 'minio_image=%s\n' "${MINIO_IMAGE:-minio/minio:RELEASE.2024-08-29T01-40-52Z}"
+  printf 'postgres_artifact=postgres.dump\n'
+  printf 'redis_artifact=redis.rdb\n'
+  printf 'minio_artifact=minio/\n'
+  if [ -f "$destination/new-api-postgres.dump" ]; then
+    printf 'new_api_postgres_artifact=new-api-postgres.dump\n'
+  fi
 } > "$destination/manifest.txt"
 
 (

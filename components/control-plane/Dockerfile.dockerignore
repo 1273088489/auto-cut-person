@@ -1,0 +1,10 @@
+.git
+**/.env
+**/.env.*
+**/.runtime
+**/.runtime/**
+**/node_modules
+**/dist
+**/test
+**/e2e
+**/*.log

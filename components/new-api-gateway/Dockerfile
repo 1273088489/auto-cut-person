@@ -13,6 +13,5 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/src
 
-USER 65532:65532
-ENTRYPOINT ["python3"]
+ENTRYPOINT ["python3", "-m", "secret_entrypoint"]
 CMD ["-m", "gateway_runtime"]
