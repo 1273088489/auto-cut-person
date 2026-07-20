@@ -13,7 +13,10 @@ relay 或真实 Provider 已验证的声明。
 在仓库目录执行：
 
 ```bash
-cd /home/angel/projects/auto-cut2.0-next-worktrees/release-gate/components/infra
+cd /home/angel/projects/auto-cut2.0/components/infra
+# 若已有旧 .env，先确认它没有被其他测试占用；带 tag-only NEW_API_IMAGE
+# 的旧文件应保留为备份并重新生成，不能用于本次门禁配置。
+if grep -q '^NEW_API_IMAGE=[^=]*@sha256:' .env 2>/dev/null; then :; elif test -f .env; then mv .env .env.pre-nxt013-backup; fi
 ./scripts/bootstrap.sh
 docker compose --env-file .env \
   --profile gateway --profile application --profile synthetic \
@@ -46,7 +49,8 @@ curl -kfsS https://127.0.0.1:9443/healthz
 
 页面会自动创建本地 synthetic workspace 和 project。按页面导航依次操作：
 
-1. 在“素材”上传 `components/web-app/public/fixtures/synthetic-preview.mp4`。
+1. 在“素材”上传
+   `/home/angel/projects/auto-cut2.0/components/web-app/public/fixtures/synthetic-preview.mp4`。
    等状态变为“已就绪”。也可以使用自己制作的非敏感 MP4；不要使用真实客户素材。
 2. 在“脚本与分镜”点击“生成脚本与分镜”，等待任务离开进行中状态，并确认出现
    候选方案。
