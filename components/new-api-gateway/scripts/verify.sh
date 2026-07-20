@@ -29,6 +29,11 @@ mkdir -p "$staged_runtime_dir"
 cp -R components/new-api-gateway/src components/new-api-gateway/config "$staged_runtime_dir/"
 PYTHONPATH="$staged_runtime_dir/src" python3 -c 'import sanitizer; assert sanitizer.POLICY_PATH.parent.name == "config"'
 test "$(git check-ignore -v components/new-api-gateway/.runtime/secrets/probe 2>/dev/null | wc -l)" -ge 1
+test "$(git check-ignore -v components/new-api-gateway/.runtime/secrets/deepseek_api_key 2>/dev/null | wc -l)" -ge 1
 grep -q '^\.runtime/' components/new-api-gateway/.dockerignore
 grep -q '^\.env\.\*' components/new-api-gateway/.dockerignore
+grep -q 'deepseek_api_key:' components/new-api-gateway/docker-compose.yml
+grep -q 'DEEPSEEK_API_KEY_FILE: /run/secrets/deepseek_api_key' components/new-api-gateway/docker-compose.yml
+! grep -q 'DEEPSEEK_API_KEY=' components/new-api-gateway/.env.example components/new-api-gateway/.env.mock.example
+! sed -n '/mock-provider:/,/^  [a-z].*:/p' components/new-api-gateway/docker-compose.yml | grep -q 'deepseek_api_key'
 git diff --check

@@ -1,0 +1,8 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "path": "/chat/completions",
+  "model": "deepseek-v4-flash",
+  "max_output_tokens": 32768,
+  "features": ["text_only", "structured_json", "non_streaming"]
+}

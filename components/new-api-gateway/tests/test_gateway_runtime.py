@@ -1,5 +1,6 @@
 import json
 import pathlib
+import socket
 import sys
 import tempfile
 import threading
@@ -13,8 +14,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from gateway_runtime import (  # noqa: E402
     GatewayApplication,
     GatewayConfig,
+    RequestCancelled,
     RuntimeConfigError,
+    UrllibTransport,
     UpstreamFailure,
+    _watch_client_disconnect,
     _parse_retry_after_seconds,
 )
 
@@ -34,8 +38,9 @@ class ReplayTransport:
         self.failure = None
         self.delay_seconds = 0
         self.image_response = fixture("image.response.json")
+        self.cancel_after_request = False
 
-    def request(self, method, url, *, token, body, timeout_seconds):
+    def request(self, method, url, *, token, body, timeout_seconds, cancel_event=None):
         self.calls.append(
             {
                 "method": method,
@@ -51,6 +56,10 @@ class ReplayTransport:
             failure = self.failure
             self.failure = None
             raise failure
+        if self.cancel_after_request and cancel_event is not None:
+            cancel_event.set()
+        if url == "https://api.deepseek.com/chat/completions":
+            return fixture("deepseek.response.json")
         if url.endswith("/v1/chat/completions"):
             return fixture("chat.response.json")
         if url.endswith("/v1/images/generations"):
@@ -69,11 +78,13 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.worker_token = self._secret(root, "worker-token", "synthetic-worker-token")
         self.new_api_token = self._secret(root, "new-api-token", "synthetic-new-api-token")
         self.video_key = self._secret(root, "video-key", "synthetic-video-key")
+        self.deepseek_key = self._secret(root, "deepseek-key", "synthetic-deepseek-key")
         self.transport = ReplayTransport()
         self.config = GatewayConfig(
             worker_token_file=self.worker_token,
             new_api_token_file=self.new_api_token,
             agnes_video_key_file=self.video_key,
+            deepseek_api_key_file=self.deepseek_key,
             new_api_base_url="https://new-api.invalid",
             agnes_video_base_url="https://provider.invalid",
             state_db=root / "state" / "runtime.sqlite3",
@@ -265,6 +276,95 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertEqual(error.body["error"]["retry_after_seconds"], 60)
         self.assertEqual(error.headers["Retry-After"], "60")
         self.assertNotIn(canary, json.dumps(error.body))
+
+    def test_deepseek_json_channel_is_fixed_text_only_and_projects_usage(self):
+        response = self.application.handle(
+            "POST", "/internal/v1/deepseek/chat", self.headers,
+            self._body({"messages": [{"role": "user", "content": "Make a storyboard."}], "max_output_tokens": 100}),
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.body["model"], "deepseek-v4-flash")
+        self.assertEqual(response.body["json"], {"suggested_description": "Synthetic suggestion"})
+        self.assertEqual(response.body["usage"], {"input_tokens": 12, "output_tokens": 8})
+        call = self.transport.calls[-1]
+        self.assertEqual(call["url"], "https://api.deepseek.com/chat/completions")
+        self.assertEqual(call["body"]["model"], "deepseek-v4-flash")
+        self.assertFalse(call["body"]["stream"])
+        self.assertEqual(call["body"]["response_format"], {"type": "json_object"})
+        rejected = self.application.handle(
+            "POST", "/internal/v1/deepseek/chat", self.headers,
+            self._body({"model": "other", "messages": [{"role": "user", "content": "x"}]}),
+        )
+        self.assertEqual(rejected.status, 422)
+
+    def test_deepseek_empty_json_and_sensitive_error_are_not_exposed(self):
+        self.transport.failure = UpstreamFailure(429, fixture("deepseek.error-rate-limit.json"))
+        limited = self.application.handle("POST", "/internal/v1/deepseek/chat", self.headers, self._body({"messages": [{"role": "user", "content": "x"}]}))
+        self.assertEqual(limited.status, 429)
+        self.assertNotIn("SENSITIVE_CANARY", json.dumps(limited.body))
+        original = self.transport.request
+        self.transport.request = lambda *args, **kwargs: fixture("deepseek.empty-json.json")
+        invalid = self.application.handle("POST", "/internal/v1/deepseek/chat", self.headers, self._body({"messages": [{"role": "user", "content": "x"}]}))
+        self.assertEqual(invalid.status, 502)
+        self.assertEqual(invalid.body["error"]["code"], "OUTPUT_VALIDATION_FAILED")
+        self.transport.request = original
+
+    def test_deepseek_5xx_and_timeout_are_normalized(self):
+        self.transport.failure = UpstreamFailure(503, fixture("deepseek.error-5xx.json"))
+        unavailable = self.application.handle("POST", "/internal/v1/deepseek/chat", self.headers, self._body({"messages": [{"role": "user", "content": "x"}]}))
+        self.assertEqual(unavailable.status, 503)
+        self.assertEqual(unavailable.body["error"]["code"], "PROVIDER_UNAVAILABLE")
+        self.transport.failure = TimeoutError(fixture("deepseek.timeout.json")["error"]["message"])
+        timed_out = self.application.handle("POST", "/internal/v1/deepseek/chat", self.headers, self._body({"messages": [{"role": "user", "content": "x"}], "deadline_ms": 10}))
+        self.assertEqual(timed_out.status, 504)
+        self.assertEqual(timed_out.body["error"]["code"], "PROVIDER_TIMEOUT")
+
+    def test_deepseek_cancellation_prevents_upstream_request(self):
+        cancellation = threading.Event()
+        cancellation.set()
+        response = self.application.handle(
+            "POST", "/internal/v1/deepseek/chat", self.headers,
+            self._body({"messages": [{"role": "user", "content": "x"}]}), cancellation,
+        )
+        self.assertEqual(response.status, 504)
+        self.assertEqual(response.body["error"]["code"], "PROVIDER_TIMEOUT")
+        self.assertEqual(self.transport.calls, [])
+
+    def test_transport_cancellation_prevents_network_request(self):
+        cancellation = threading.Event()
+        cancellation.set()
+        with self.assertRaises(RequestCancelled):
+            UrllibTransport().request(
+                "POST", "https://provider.invalid/chat/completions", token="synthetic-token",
+                body={"model": "synthetic"}, timeout_seconds=1, cancel_event=cancellation,
+            )
+
+    def test_deepseek_discards_completed_upstream_result_after_cancellation(self):
+        cancellation = threading.Event()
+        self.transport.cancel_after_request = True
+        response = self.application.handle(
+            "POST", "/internal/v1/deepseek/chat", self.headers,
+            self._body({"messages": [{"role": "user", "content": "x"}]}), cancellation,
+        )
+        self.assertEqual(response.status, 504)
+        self.assertEqual(response.body["error"]["code"], "PROVIDER_TIMEOUT")
+        self.assertEqual(len(self.transport.calls), 1)
+
+    def test_client_disconnect_watcher_cancels_request(self):
+        server_socket, client_socket = socket.socketpair()
+        cancellation = threading.Event()
+        stop = threading.Event()
+        watcher = threading.Thread(
+            target=_watch_client_disconnect,
+            args=(server_socket, cancellation, stop),
+            daemon=True,
+        )
+        watcher.start()
+        client_socket.close()
+        self.assertTrue(cancellation.wait(1))
+        stop.set()
+        watcher.join(timeout=1)
+        server_socket.close()
 
     def test_retry_after_is_parsed_and_bounded(self):
         self.assertEqual(_parse_retry_after_seconds("120"), 120)
