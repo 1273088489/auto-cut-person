@@ -156,3 +156,21 @@
   合并提交分别为 `171b46a` 与 `ff028c6`。Control Plane 22/22、Media Worker
   64/64、两组件 check 均在主仓库重跑通过。剩余 NXT-012 编排与恢复改动随后提交并
   合并；不调用真实 API、不使用真实密钥，运行时证据目录保持 ignored。
+
+### 2026-07-20 最终提交与合并闭环
+
+- `commits`：NXT-012 编排、恢复和证据改动提交为 `ade177c`，以 no-ff 合并至
+  `main`，合并提交为 `ef26447`。最终顺序为 generation lease、Worker runtime、
+  NXT-012 stack recovery；主仓库与任务工作树在合并后均保持干净。
+- `post_merge_verification`：主仓库重跑 Control Plane 22/22、Media Worker 64/64、
+  Gateway 34/34、Renderer 27/27、组件 check、Infra shell/diff 和静态 Compose policy，
+  均通过。12 组 image digest/inspect/SPDX evidence 的 checksum 再次通过；完整 Compose
+  栈长期服务仍 healthy，`minio-init` 按预期 exited 0。
+- `local_environment_note`：主仓库现有 ignored `components/infra/.env` 使用旧 New API
+  镜像设置，直接作为默认 env 会被 digest policy 拒绝；未读取、覆盖或提交该私有文件。
+  使用 bootstrap 在 `/tmp` 生成的一次性合成 env 后，同一 `verify.sh` 静态门禁通过，
+  临时目录已删除。后续在主仓库运行栈前应按 Infra README 重新生成本地 `.env`。
+- `cleanup_and_handoff`：同步用临时 stash 在逐文件对象哈希确认并完成提交合并后已删除；
+  两个前置 worktree 保留，仅存在原有未跟踪 `node_modules`。未清理业务卷、未停止审阅栈、
+  未执行远程 push，未调用真实 API，未读取、使用或输出真实密钥。NXT-012 保持
+  `completed`，交付 NXT-013 release gate。
