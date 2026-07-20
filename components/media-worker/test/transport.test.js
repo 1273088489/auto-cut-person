@@ -8,6 +8,7 @@ import {
   FfmpegMediaValidator,
   GatewayHttpTransport,
   MediaWorker,
+  S3CompatibleHttpClient,
   S3PrivateObjectStore,
   SafeHttpDownloader
 } from "../src/index.js";
@@ -100,7 +101,7 @@ test("safe downloader accepts only a credential-free HTTP controlled egress prox
 });
 
 test("safe downloader builds a CONNECT and reuses its TLS socket without direct fallback", async () => {
-  const calls = { connect: [], tls: [], https: [] };
+  const calls = { connect: [], tls: [], tunnel: [] };
   const tunnelSocket = new EventEmitter();
   tunnelSocket.destroy = () => {};
   const tlsSocket = new EventEmitter();
@@ -125,23 +126,25 @@ test("safe downloader builds a CONNECT and reuses its TLS socket without direct 
       queueMicrotask(() => tlsSocket.emit("secureConnect"));
       return tlsSocket;
     },
-    httpsRequestImpl: (options, callback) => {
-      calls.https.push(options);
+    tunneledRequestImpl: (options, callback) => {
+      calls.tunnel.push(options);
       const value = request();
-      queueMicrotask(() => callback(Object.assign(Readable.from([Buffer.from("fixture")]), {
+      queueMicrotask(() => callback(Object.assign(Readable.from([Buffer.from("first-"), Buffer.from("second")]), {
         statusCode: 200, headers: { "content-type": "application/octet-stream" }
       })));
       return value;
     }
   });
   const result = await downloader.download("https://media.invalid/result", { contentType: "application/octet-stream" });
-  assert.equal(result.body.toString(), "fixture");
+  assert.equal(result.body.toString(), "first-second");
   assert.equal(calls.connect[0].host, "egress-proxy");
   assert.equal(calls.connect[0].path, "media.invalid:443");
   assert.equal(calls.tls[0].socket, tunnelSocket);
   assert.equal(calls.tls[0].servername, "media.invalid");
-  assert.equal(calls.https[0].createConnection(), tlsSocket);
-  assert.equal(calls.https[0].hostname, "media.invalid");
+  assert.equal(calls.tunnel[0].agent.createConnection(), tlsSocket);
+  assert.equal(calls.tunnel[0].protocol, "http:");
+  assert.equal(calls.tunnel[0].hostname, "media.invalid");
+  assert.equal(calls.tunnel[0].headers.Host, "media.invalid:443");
 });
 
 test("shared address policy rejects reserved IPv4/IPv6 literals and unsafe HTTP gateway origins", async () => {
@@ -201,6 +204,32 @@ test("MediaWorker defaults to fail-closed media validation", () => {
   const provider = { submit() {}, status() {}, result() {}, cancel() {}, verifyWebhook() {} };
   const worker = new MediaWorker({ provider, jobs: {}, queue: {}, webhookInbox: {}, downloader: {}, objectStore: {} });
   assert.equal(worker.output.requireMediaValidation, true);
+});
+
+test("S3-compatible client signs a bounded private object write without exposing credentials", async () => {
+  let call;
+  const client = new S3CompatibleHttpClient({
+    endpoint: "http://minio:9000",
+    accessKey: "synthetic-access-key",
+    secretKey: "synthetic-secret-key",
+    allowInsecureHttp: true,
+    clock: () => new Date("2026-07-20T01:02:03.000Z"),
+    fetchImpl: async (url, options) => {
+      call = { url, options };
+      return new Response("", { status: 200, headers: { ETag: '"synthetic-etag"' } });
+    }
+  });
+  const result = await client.putObject({
+    bucket: "private-results", key: "workspaces/workspace-1/provider-results/object 1",
+    body: Buffer.from("synthetic bytes"), contentType: "video/mp4"
+  });
+  assert.equal(call.url, "http://minio:9000/private-results/workspaces/workspace-1/provider-results/object%201");
+  assert.equal(call.options.redirect, "error");
+  assert.match(call.options.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=synthetic-access-key\/20260720\/us-east-1\/s3\/aws4_request,/);
+  assert.equal(call.options.headers.Authorization.includes("synthetic-secret-key"), false);
+  assert.equal(call.url.includes("synthetic-access-key"), false);
+  assert.deepEqual(result, { etag: '"synthetic-etag"' });
+  assert.throws(() => new S3CompatibleHttpClient({ endpoint: "http://objects.example.com", accessKey: "a", secretKey: "b", allowInsecureHttp: true }), /credential-free origin/);
 });
 
 test("S3 adapter writes private objects and commits a durable receipt", async () => {

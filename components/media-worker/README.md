@@ -90,10 +90,21 @@ corresponding fact commits and can always be rebuilt.
 The standalone process runs migrations, connects to PostgreSQL and Redis, and
 publishes `/healthz` and `/readyz` on `127.0.0.1:3001` by default. `/healthz` is
 liveness and may return 200 while the process is deliberately not ready.
-Because this component contains no real Provider HTTP/downloader or trusted
-Control Plane client, the standalone composition returns 503 from `/readyz`.
-It must not advertise consumption capability until a deployment composition
-injects both handlers.
+The default standalone mode remains fail-closed and returns 503 from `/readyz`.
+`WORKER_RUNTIME_MODE=production` enables the reviewed composition: the Gateway
+Provider transport, trusted Control Plane HTTP lease client, safe downloader,
+FFmpeg validator, bucket-scoped S3-compatible object store, durable receipts,
+and both runtime loops. Continuous probes cover Gateway, Control Plane, and
+object storage; a failed probe makes readiness 503 and pauses new Control Plane
+claims until dependencies recover. Explicitly transient Control Plane network,
+timeout, 408, 429, and 5xx lease errors are retried with bounded polling; auth,
+scope, fencing, and response-contract failures remain fail-closed. The NXT-012
+synthetic flow verifies `200 -> 503 -> 200` recovery for Gateway, Control Plane,
+and object-storage outages.
+
+The production image copies the reviewed, pinned Renderer toolchain into
+`/opt/media-tools`; it does not accept a system `PATH` FFmpeg fallback.
+Missing or non-executable `ffmpeg`/`ffprobe` is a readiness failure.
 
 The reusable `DurableMediaRuntime` requires a ready Provider handler and the
 trusted generation-scoped service port described above, with the NXT-004-shaped
@@ -130,6 +141,13 @@ Required configuration:
 - Runtime: optional `HOST`, `PORT`, `WORKER_MAX_ATTEMPTS`, `REDIS_QUEUE_KEY`,
   `SHUTDOWN_TIMEOUT_MS`, `REDIS_TIMEOUT_MS`, `PGCONNECT_TIMEOUT_MS`,
   `PGQUERY_TIMEOUT_MS`, and `PGSTATEMENT_TIMEOUT_MS`.
+- Production composition: `WORKER_RUNTIME_MODE=production`, `WORKER_ID`,
+  `GATEWAY_BASE_URL`, `CONTROL_PLANE_BASE_URL`, `OBJECT_STORE_ENDPOINT`,
+  `OBJECT_BUCKET`, and the purpose-specific secret files
+  `WORKER_GATEWAY_TOKEN_FILE`, `CONTROL_PLANE_SERVICE_TOKEN_FILE`,
+  `AGNES_WEBHOOK_SECRET_FILE`, `OBJECT_STORE_ACCESS_KEY_FILE`, and
+  `OBJECT_STORE_SECRET_KEY_FILE`. `ALLOW_INTERNAL_HTTP=true` is limited to
+  credential-free loopback or single-label container origins.
 
 The current v1 shared contract supports `llm`, `image`, and `video` only, so
 this task implements Agnes Video end to end. ASR/TTS must not be represented as

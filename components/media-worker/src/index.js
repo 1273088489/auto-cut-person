@@ -20,5 +20,8 @@ export {
   ControlPlaneTaskRuntime,
   assertControlPlaneTaskLeasePort
 } from "./control-plane-port.js";
+export { HttpControlPlaneTaskLeasePort } from "./control-plane-http.js";
+export { S3CompatibleHttpClient } from "./s3-http-client.js";
+export { createProductionRuntime } from "./composition.js";
 export { createHealthService, evaluateHealthRequest } from "./health.js";
 export { sanitize, sanitizeErrorContract, sanitizeForLog } from "../../contracts/security/v1/sanitizer.mjs";

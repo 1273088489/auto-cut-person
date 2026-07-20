@@ -29,6 +29,7 @@ export class ControlPlaneTaskRuntime {
     idleMs = 250,
     renewEveryMs = Math.max(100, Math.floor(leaseSeconds * 1000 / 3)),
     observeEveryMs = 100,
+    dependencyReady = () => true,
     shutdownTimeoutMs = 10_000
   } = {}) {
     this.controlPlaneTasks = assertControlPlaneTaskLeasePort(controlPlaneTasks);
@@ -52,6 +53,8 @@ export class ControlPlaneTaskRuntime {
     this.renewEveryMs = renewEveryMs;
     this.observeEveryMs = observeEveryMs;
     this.shutdownTimeoutMs = shutdownTimeoutMs;
+    if (typeof dependencyReady !== "function") throw new TypeError("dependencyReady must be a function");
+    this.dependencyReady = dependencyReady;
     this.accepting = false;
     this.running = false;
     this.active = null;
@@ -94,11 +97,22 @@ export class ControlPlaneTaskRuntime {
     this.running = true;
     try {
       while (this.accepting) {
-        const task = await this.controlPlaneTasks.claimTask({
-          workerId: this.workerId,
-          leaseSeconds: this.leaseSeconds,
-          taskType: "generation"
-        });
+        if (this.dependencyReady() !== true) {
+          await abortableDelay(this.idleMs, this.controller.signal);
+          continue;
+        }
+        let task;
+        try {
+          task = await this.controlPlaneTasks.claimTask({
+            workerId: this.workerId,
+            leaseSeconds: this.leaseSeconds,
+            taskType: "generation"
+          });
+        } catch (error) {
+          if (error?.retryable !== true) throw error;
+          await abortableDelay(this.idleMs, this.controller.signal);
+          continue;
+        }
         if (!task) {
           await abortableDelay(this.idleMs, this.controller.signal);
           continue;
@@ -122,7 +136,7 @@ export class ControlPlaneTaskRuntime {
     const lease = taskLease(task, this.workerId);
     const deadlineAt = taskDeadline(task);
     const controller = new AbortController();
-    const active = { controller, leaseLost: false };
+    const active = { controller, leaseLost: false, retryableLeaseFailure: false };
     this.active = active;
     let stopped = false;
     let timer;
@@ -130,8 +144,9 @@ export class ControlPlaneTaskRuntime {
       if (stopped || active.leaseLost) return;
       try {
         await this.controlPlaneTasks.renewTaskLease({ ...lease, leaseSeconds: this.leaseSeconds });
-      } catch {
+      } catch (error) {
         active.leaseLost = true;
+        active.retryableLeaseFailure = error?.retryable === true;
         controller.abort();
       }
       if (!stopped && !active.leaseLost && this.accepting) {
@@ -151,7 +166,9 @@ export class ControlPlaneTaskRuntime {
         job = await this.#waitForTerminal(submitted.job_id, controller.signal);
       } catch (error) {
         if (controller.signal.aborted) {
-          if (active.leaseLost && this.accepting) throw new Error("Control Plane task lease became stale");
+          if (active.leaseLost && this.accepting && !active.retryableLeaseFailure) {
+            throw new Error("Control Plane task lease became stale");
+          }
           return;
         }
         const failure = error instanceof WorkerError ? error : classifyFailure(error, { stage: "task" });
@@ -160,11 +177,15 @@ export class ControlPlaneTaskRuntime {
       }
       if (active.leaseLost || !this.accepting || controller.signal.aborted) return;
       const state = terminalState(job.state);
-      await this.controlPlaneTasks.completeTaskLease({
-        ...lease,
-        state,
-        ...(state === "succeeded" ? { result: job.result ?? null } : { error: job.error ?? null })
-      });
+      try {
+        await this.controlPlaneTasks.completeTaskLease({
+          ...lease,
+          state,
+          ...(state === "succeeded" ? { result: job.result ?? null } : { error: job.error ?? null })
+        });
+      } catch (error) {
+        if (error?.retryable !== true) throw error;
+      }
     } finally {
       stopped = true;
       clearTimeout(timer);

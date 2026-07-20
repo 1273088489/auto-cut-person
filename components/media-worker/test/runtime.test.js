@@ -1,14 +1,122 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   ControlPlaneTaskRuntime,
+  createProductionRuntime,
   DurableQueueRuntime,
   DurableWorkerStore,
+  HttpControlPlaneTaskLeasePort,
   evaluateHealthRequest
 } from "../src/index.js";
 import { runStandalone } from "../src/server.js";
+
+test("production composition reads distinct secret files and wires the durable runtime", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "auto-cut-worker-composition-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const secrets = {
+    gateway: "synthetic-gateway-token",
+    controlPlane: "synthetic-control-plane-token",
+    webhook: "synthetic-webhook-secret",
+    access: "synthetic-object-access",
+    secret: "synthetic-object-secret"
+  };
+  for (const [name, value] of Object.entries(secrets)) await writeFile(join(directory, name), value, { mode: 0o600 });
+  const captured = {};
+  const factory = (name, value = {}) => (options) => { captured[name] = options; return value; };
+  const runtime = { start() {}, stop() {}, status() { return {}; } };
+  const store = {};
+  const result = await createProductionRuntime({
+    store,
+    environment: {
+      WORKER_ID: "worker-1",
+      WORKER_GATEWAY_TOKEN_FILE: join(directory, "gateway"),
+      CONTROL_PLANE_SERVICE_TOKEN_FILE: join(directory, "controlPlane"),
+      AGNES_WEBHOOK_SECRET_FILE: join(directory, "webhook"),
+      OBJECT_STORE_ACCESS_KEY_FILE: join(directory, "access"),
+      OBJECT_STORE_SECRET_KEY_FILE: join(directory, "secret"),
+      GATEWAY_BASE_URL: "http://gateway-adapter:8080",
+      CONTROL_PLANE_BASE_URL: "http://control-plane:3000",
+      OBJECT_STORE_ENDPOINT: "http://minio:9000",
+      OBJECT_BUCKET: "private-results",
+      ALLOW_INTERNAL_HTTP: "true"
+    },
+    factories: {
+      gateway: factory("gateway", {}),
+      provider: factory("provider", {}),
+      mediaValidator: factory("mediaValidator", { validate() {} }),
+      downloader: factory("downloader", {}),
+      s3Client: factory("s3Client", {}),
+      objectStore: factory("objectStore", {}),
+      controlPlaneTasks: factory("controlPlaneTasks", {}),
+      worker: factory("worker", {}),
+      runtime: factory("runtime", runtime)
+    }
+  });
+  assert.equal(typeof result.start, "function");
+  assert.equal(captured.gateway.bearerToken, secrets.gateway);
+  assert.equal(captured.controlPlaneTasks.bearerToken, secrets.controlPlane);
+  assert.equal(captured.controlPlaneTasks.workspaceId, null);
+  assert.equal(captured.provider.webhookSecret, secrets.webhook);
+  assert.equal(captured.s3Client.accessKey, secrets.access);
+  assert.equal(captured.s3Client.secretKey, secrets.secret);
+  assert.equal(captured.objectStore.receipts, store);
+  assert.equal(captured.worker.output.requireMediaValidation, true);
+  assert.equal(captured.runtime.queue, store);
+  assert.equal(captured.runtime.workerId, "worker-1");
+  assert.equal(captured.runtime.owner, "worker-1");
+  await result.stop();
+});
+
+test("HTTP Control Plane lease port fixes generation capability and service identity", async () => {
+  const requests = [];
+  const responses = [
+    {
+      id: "task-1", workspace_id: "workspace-1", revision_id: "revision-1", type: "generation",
+      input: { prompt: "synthetic" }, timeout_seconds: 60, created_at: "2026-07-20T00:00:00.000Z",
+      lease_owner: "worker-1", lease_token: "9", lease_expires_at: "2026-07-20T00:01:00.000Z"
+    },
+    { lease_token: "9", lease_expires_at: "2026-07-20T00:02:00.000Z" },
+    { id: "task-1", workspace_id: "workspace-1", type: "generation", state: "succeeded" }
+  ];
+  const port = new HttpControlPlaneTaskLeasePort({
+    baseUrl: "http://control-plane:3000",
+    bearerToken: "synthetic-service-token",
+    workspaceId: "workspace-1",
+    workerId: "worker-1",
+    allowInsecureHttp: true,
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      return new Response(JSON.stringify(responses.shift()), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+  });
+  const task = await port.claimTask({ workerId: "worker-1", taskType: "generation", leaseSeconds: 30 });
+  assert.equal(task.type, "generation");
+  assert.equal(JSON.parse(requests[0].init.body).capability, "generation");
+  assert.equal(requests[0].init.redirect, "error");
+  await port.renewTaskLease({ workspaceId: "workspace-1", taskId: "task-1", workerId: "worker-1", leaseToken: "9", leaseSeconds: 30 });
+  await port.completeTaskLease({ workspaceId: "workspace-1", taskId: "task-1", workerId: "worker-1", leaseToken: "9", state: "succeeded", result: {} });
+  assert.equal(requests.every(({ init }) => init.headers.Authorization === "Bearer synthetic-service-token"), true);
+});
+
+test("HTTP Control Plane lease port rejects scope mismatches", async () => {
+  const port = new HttpControlPlaneTaskLeasePort({
+    baseUrl: "http://control-plane:3000", bearerToken: "synthetic", workspaceId: "workspace-1", workerId: "worker-1",
+    allowInsecureHttp: true,
+    fetchImpl: async () => new Response(JSON.stringify({
+      id: "task-1", workspace_id: "workspace-1", type: "render", input: {}, timeout_seconds: 60,
+      created_at: "2026-07-20T00:00:00.000Z", lease_owner: "worker-1", lease_token: "1", lease_expires_at: "2026-07-20T00:01:00.000Z"
+    }), { status: 200 })
+  });
+  await assert.rejects(() => port.claimTask({ workerId: "worker-1", taskType: "render" }), /taskType must be generation/);
+  await assert.rejects(() => port.claimTask({ workerId: "worker-1", taskType: "generation" }), /trusted generation scope/);
+  await assert.rejects(() => port.renewTaskLease({ workspaceId: "workspace-2", taskId: "task-1", workerId: "worker-1", leaseToken: "1" }), /workspaceId/);
+  await assert.rejects(() => port.renewTaskLease({ workspaceId: "workspace-1", taskId: "task-1", workerId: "other-worker", leaseToken: "1" }), /workerId/);
+});
 
 test("runtime renews a long task and acknowledges it once", async () => {
   let leased = false;
@@ -279,6 +387,33 @@ test("generation-scoped Control Plane port filters task types and fails closed o
   assert.equal(misrouted.status().lastError, "Control Plane task runtime failed");
   assert.equal(submissions, 0);
   assert.equal(completions, 0);
+});
+
+test("Control Plane task runtime retries an explicitly transient claim failure", async () => {
+  let claims = 0;
+  const runtime = new ControlPlaneTaskRuntime({
+    controlPlaneTasks: {
+      capability: "generation",
+      async claimTask() {
+        claims += 1;
+        if (claims === 1) throw Object.assign(new Error("synthetic dependency outage"), { retryable: true });
+        return null;
+      },
+      async renewTaskLease() { throw new Error("not claimed"); },
+      async completeTaskLease() { throw new Error("not claimed"); }
+    },
+    worker: {
+      async submit() { throw new Error("not called"); },
+      async get() { throw new Error("not called"); }
+    },
+    workerId: "worker-recovery",
+    idleMs: 1
+  });
+  runtime.start();
+  await waitFor(() => claims >= 2);
+  assert.equal(runtime.status().accepting, true);
+  assert.equal(runtime.status().lastError, null);
+  await runtime.stop();
 });
 
 test("Control Plane active observation aborts promptly on shutdown or stale renewal", async () => {
