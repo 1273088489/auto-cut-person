@@ -171,6 +171,8 @@ Project brief -> DeepSeek description suggestion (human apply)
 
 - `contracts` 发布 provider-neutral 项目 brief、结构化文本结果和候选媒体关联；Provider 名称使用可扩展 identifier，不以单值 enum 锁死 Agnes。
 - Control Plane 拥有项目资料、描述建议任务、分镜 revision 和候选/渲染关联。模型建议不自动覆盖用户文本，模型结果不绕过 revision 与审批真相。
+- 项目更新与生成终态使用 revision version/fencing token；过期持有者不得写入成功 effect。工作区级幂等重放返回原 task/effect。候选成功必须将私有 asset、receipt、revision projection、closed effect 与 `succeeded` 在一个验证后的事务中提交。
+- 描述和分镜都是待人工应用的 suggestion，不自动修改项目或新建 revision。DeepSeek 输出为本地校验的 closed JSON：正好四段分镜和三个方向，模型不生成内部 ID。
 - New API Gateway 持有 DeepSeek/Agnes credential 和上游 mapping；DeepSeek 使用 `https://api.deepseek.com/chat/completions` 与 `deepseek-v4-flash`。
 - Media Worker 通过 registry 解析 provider/capability。同步 DeepSeek completion 仍包装为可恢复内部任务；Agnes Video 使用官方 `agnes-video-v2.0`、`num_frames/frame_rate`、`image` 和 `metadata.url`，只启用 polling。
 - 首版 DeepSeek 是文本输入：项目 brief 与资产名称/类型可进入 prompt，原始图片或视频内容不发送给 DeepSeek。图像理解是后续独立能力。

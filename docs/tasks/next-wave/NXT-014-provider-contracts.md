@@ -31,3 +31,27 @@
 ## 执行记录与交接
 
 由任务智能体追加，保留以上指令。
+
+### 执行记录（待用户审阅，未提交）
+
+- `agent_invocations`:
+  - `api-platform-engineer`：已完整读取角色说明、任务书、交接、架构、RUNBOOK、矩阵及现有 Contracts/OpenAPI/schema/E2E；发布并验证本任务合同增量。
+  - `software-architect`：只读复核确认 Contracts -> Control Plane -> Worker 边界；要求项目/version 与 revision fencing 一致、终态 effect 原子提交、公开 projection 不泄露 Provider 私有字段。
+  - `ai-engineer`：只读复核确认 DeepSeek 必须 text-only/non-streaming/local JSON validation，模型输出不得含内部 ID，四场景/三方向为 closed exact-count schema；确认 Agnes polling-only 及 capability registry 语义。
+  - `backend-architect`：只读复核确认 workspace-scoped idempotency replay 返回原 task/effect，candidate asset/receipt/projection/effect/success 同一验证后事务，stale fence 不得发布 effect。
+  - `frontend-developer`：只读复核要求 workspace-scoped provider-neutral capability discovery、project update 返回 current revision fence、candidate 显式绑定已成功 storyboard task 和 direction index；均已纳入合同。
+- `scope_completed`:
+  - additive `Project.brief`（industry、creative purpose、conditional custom label、target audience、primary message），保持 top-level editable `description`。
+  - fenced project update、`current_revision` fence、description suggestion/storyboard generation/candidate generation 三个幂等 Control Plane operation/DTO，及 provider-neutral capability discovery。
+  - DeepSeek description suggestion 与 closed 一套四场景/三个方向 schema；模型 DTO 无内部 ID。provider identifier/capability 由可扩展 registry 声明控制，未知 capability 规范化为 `UNSUPPORTED_CAPABILITY`。
+  - closed success effects，candidate asset + receipt + projection + effect + success 的 exactly-once 事务与公开投影规则；无 Provider raw payload、URL 或 credential。
+- `files_changed`: `components/contracts/README.md`、`components/contracts/openapi/v1/control-plane.openapi.yaml`、`components/contracts/schemas/v1/{control-plane,generation,provider}.schema.json`、`components/contracts/fixtures/v1/{provider-capabilities,provider-capabilities-deepseek}.json`、`components/e2e/test/contracts.test.js`、`docs/{architecture,next-wave-architecture}.md`、本任务书。
+- `contracts_changed`: 所有字段、DTO、operation 和 capability discovery 均为 `/v1` additive 合同。既有 task state enum、原有 Agnes LLM/image fixture capability 和既有资源字段未删除或改义。
+- `verification`:
+  - `node -e 'JSON.parse(...)'`：control-plane/provider schema JSON 解析通过。
+  - `npm --prefix components/e2e run test:contracts`：7/7 通过；覆盖 AJV、OpenAPI refs、fixtures、消费者静态矩阵、敏感字段，以及 custom label、4/3 count、模型 ID、task effect state/kind/泄露、provider identifier 负向用例。
+  - `git diff --check`：通过。
+- `known_risks`: 此任务只发布合同与合成 fixture；NXT-015 尚未实现 fenced persistence/apply transaction，NXT-016 尚未实现 DeepSeek adapter。真实密钥、真实 Provider、Control Plane/Worker/Gateway/Web 均未读取、调用或实现。
+- `next_owner`:
+  - NXT-015 输入：实现 project brief 持久化、`If-Match`/revision fencing、人工 apply 产生 revision、workspace idempotency 与 closed task effect/candidate receipt 原子事务；实现 capability discovery 的 Control Plane 投影。
+  - NXT-016 输入：实现 registry-selected DeepSeek `deepseek-v4-flash` text-only/non-streaming structured JSON adapter、能力 lookup `UNSUPPORTED_CAPABILITY` 与本地 `DescriptionSuggestion`/`StoryboardSuggestion` 验证；不得传送媒体 bytes/URL 或泄露 Provider payload。

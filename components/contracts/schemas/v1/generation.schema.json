@@ -7,7 +7,13 @@
     "Id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
     "Timestamp": { "type": "string", "format": "date-time" },
     "Kind": { "type": "string", "enum": ["llm", "image", "video"] },
-    "Provider": { "type": "string", "enum": ["agnes"] },
+    "Provider": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "description": "Extensible provider identifier. A request is accepted only when it matches a published capability declaration; unknown identifiers are rejected with UNSUPPORTED_CAPABILITY."
+    },
     "TaskState": { "type": "string", "enum": ["queued", "in_progress", "succeeded", "failed", "cancelled", "expired"] },
     "ChatMessage": {
       "type": "object",
