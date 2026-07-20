@@ -69,6 +69,35 @@ test("health, readiness, and trusted principal authentication follow the public 
   assert.equal(service.readiness().status, "not_ready");
 });
 
+test("generation capability discovery is workspace-scoped and provider-neutral", async (t) => {
+  const { baseUrl, workspace, secondary } = await fixture(t);
+  const allowed = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/generation-capabilities`, { token: "viewer-token" });
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.body.items.some((entry) => entry.provider === "deepseek"), true);
+  assert.doesNotMatch(JSON.stringify(allowed.body), /(credential|secret|token|authorization|url)/i);
+  const denied = await jsonRequest(baseUrl, `/v1/workspaces/${secondary.id}/generation-capabilities`, { token: "viewer-token" });
+  assert.deepEqual(denied, { status: 404, body: { error: { code: "RESOURCE_NOT_FOUND", message: "Resource not found", retryable: false } } });
+});
+
+test("project generation HTTP routes enforce fences, idempotency, roles, and public DTOs", async (t) => {
+  const { baseUrl, controlPlane, workspace } = await fixture(t);
+  const project = controlPlane.createProject(OWNER, { workspaceId: workspace.id, name: "Generation" });
+  controlPlane.createRevision(OWNER, { workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "http-generation-source" });
+  const brief = { industry: { value: "retail" }, creative_purpose: { value: "promotion" }, target_audience: "customers", primary_message: "Synthetic" };
+  const updated = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.id}`, { method: "PUT", token: "owner-token", idempotencyKey: "http-generation-update", headers: { "If-Match": '"2"' }, body: { description: "Source", brief } });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.current_revision.fencing_token, 3);
+  const replay = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.id}`, { method: "PUT", token: "owner-token", idempotencyKey: "http-generation-update", headers: { "If-Match": '"2"' }, body: { description: "Source", brief } });
+  assert.deepEqual(replay.body, updated.body);
+  const stale = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.id}`, { method: "PUT", token: "owner-token", idempotencyKey: "http-generation-stale", headers: { "If-Match": '"2"' }, body: { description: "Source", brief } });
+  assert.equal(stale.status, 409);
+  const task = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.id}/storyboard-generations`, { method: "POST", token: "owner-token", idempotencyKey: "http-storyboard-task", body: { revision_id: updated.body.current_revision.revision_id, revision_version: updated.body.current_revision.revision_version, fencing_token: updated.body.current_revision.fencing_token, provider: { provider: "deepseek", model: "deepseek-v4-flash" } } });
+  assert.equal(task.status, 202);
+  assert.equal(task.body.operation, "storyboard_generation");
+  const viewer = await jsonRequest(baseUrl, `/v1/workspaces/${workspace.id}/projects/${project.id}/storyboard-generations`, { method: "POST", token: "viewer-token", idempotencyKey: "http-storyboard-viewer", body: { revision_id: updated.body.current_revision.revision_id, revision_version: updated.body.current_revision.revision_version, fencing_token: updated.body.current_revision.fencing_token, provider: { provider: "deepseek", model: "deepseek-v4-flash" } } });
+  assert.equal(viewer.status, 403);
+});
+
 test("generation lease endpoints bind the trusted worker service identity and workspace", async (t) => {
   const { baseUrl, controlPlane, workspace, secondary } = await fixture(t);
   const calls = [];

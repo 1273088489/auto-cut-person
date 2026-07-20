@@ -47,7 +47,9 @@ test("migrations serialize startup and upgrade legacy task state", async () => {
       "003_control_persistence.sql",
       "004_web_runtime_contract.sql",
       "005_revision_approval_gate.sql",
-      "006_render_receipts.sql"
+      "006_render_receipts.sql",
+      "007_project_generation.sql",
+      "008_candidate_receipts.sql"
     ]);
     await Promise.all([left.close(), right.close()]);
 
@@ -75,6 +77,7 @@ test("empty migration rollback scripts execute conditionally", async () => {
   await withDatabase(async (url) => {
     const adapter = new PostgresControlPlane({ connection: url });
     await adapter.start();
+    const down008 = await readFile(resolve(migrationsPath, "008_candidate_receipts.down.sql"), "utf8");
     const down006 = await readFile(resolve(migrationsPath, "006_render_receipts.down.sql"), "utf8");
     const down005 = await readFile(resolve(migrationsPath, "005_revision_approval_gate.down.sql"), "utf8");
     const down004 = await readFile(resolve(migrationsPath, "004_web_runtime_contract.down.sql"), "utf8");
@@ -82,6 +85,7 @@ test("empty migration rollback scripts execute conditionally", async () => {
     const down002 = await readFile(resolve(migrationsPath, "002_contract_reconciliation.down.sql"), "utf8");
     const rollbackClient = await adapter.pool.connect();
     try {
+      await rollbackClient.query(down008);
       await rollbackClient.query(down006);
       await rollbackClient.query(down005);
       await rollbackClient.query(down004);
@@ -146,6 +150,7 @@ test("empty migration rollback scripts execute conditionally", async () => {
 
     const client = await restarted.pool.connect();
     try {
+      await client.query(down008);
       await client.query(down006);
       await client.query(down005);
       await client.query(down004);
@@ -590,6 +595,55 @@ test("verified render publication persists a receipt and links the reused export
       assert.equal(exported.state, "succeeded");
       const exportFacts = await adapter.pool.query("SELECT render_receipt_id FROM exports WHERE workspace_id = $1 AND id = $2", [workspace.id, exported.id]);
       assert.equal(exportFacts.rows[0].render_receipt_id, receiptFacts.rows[0].id);
+    } finally {
+      await adapter.close();
+    }
+  });
+});
+
+test("fenced storyboard completion atomically publishes one revision and rejects an old lease", async () => {
+  await withDatabase(async (url) => {
+    const adapter = new PostgresControlPlane({ connection: url });
+    await adapter.start();
+    try {
+      const workspace = await adapter.createWorkspace(owner, { name: "Generation", idempotencyKey: "generation-workspace-key" });
+      const project = await adapter.createProject(owner, { workspaceId: workspace.id, name: "Project", idempotencyKey: "generation-project-key" });
+      const source = await adapter.createRevision(owner, { workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "generation-source-revision" });
+      const current = await adapter.getProject(owner, project.id);
+      await adapter.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: "generation-worker", role: "worker" });
+      const task = await adapter.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "storyboard_generation", revisionId: source.id, revisionVersion: source.version, fencingToken: current.version, provider: { provider: "deepseek", model: "deepseek-v4-flash" }, idempotencyKey: "storyboard-task-key" });
+      const lease = await adapter.claimTask({ workspaceId: workspace.id, workerId: "generation-worker", taskType: "generation", workerScope: true });
+      const result = { scenes: Array.from({ length: 4 }, (_value, index) => ({ purpose: `purpose ${index}`, duration_seconds: 5, visual: "visual", narration: "narration" })), directions: Array.from({ length: 3 }, (_value, index) => ({ label: `direction ${index}`, summary: "summary", mood: "calm" })) };
+      await assert.rejects(() => adapter.completeTaskLease({ workspaceId: workspace.id, taskId: task.id, workerId: "generation-worker", leaseToken: lease.leaseToken, state: "succeeded", result: { ...result, scenes: result.scenes.slice(0, 3) } }));
+      assert.equal((await adapter.listRevisions(owner, workspace.id, project.id)).length, 1);
+      assert.equal((await adapter.getTask(owner, task.id)).status, "in_progress");
+      const completed = await adapter.completeTaskLease({ workspaceId: workspace.id, taskId: task.id, workerId: "generation-worker", leaseToken: lease.leaseToken, state: "succeeded", result });
+      assert.equal(completed.status, "succeeded");
+      const facts = await adapter.pool.query("SELECT effect FROM tasks WHERE id = $1", [task.id]);
+      assert.equal(facts.rows[0].effect.kind, "storyboard");
+      assert.equal((await adapter.listRevisions(owner, workspace.id, project.id)).length, 2);
+      const fencedProject = await adapter.getProject(owner, project.id);
+      const candidate = await adapter.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "candidate_generation", revisionId: fencedProject.currentRevision.revisionId, revisionVersion: fencedProject.currentRevision.revisionVersion, fencingToken: fencedProject.currentRevision.fencingToken, provider: { provider: "agnes", model: "agnes-video-v2.0" }, storyboardTaskId: task.id, directionIndex: 1, idempotencyKey: "candidate-task-key" });
+      const candidateLease = await adapter.claimTask({ workspaceId: workspace.id, workerId: "generation-worker", taskType: "generation", workerScope: true });
+      const candidateResult = { candidate: { name: "Candidate", summary: "Synthetic", duration: "5s", mood: "calm" }, receipt: { validation: "synthetic" } };
+      const candidateAttempts = await Promise.allSettled([0, 1].map(() => adapter.completeTaskLease({ workspaceId: workspace.id, taskId: candidate.id, workerId: "generation-worker", leaseToken: candidateLease.leaseToken, state: "succeeded", result: candidateResult })));
+      assert.equal(candidateAttempts.filter((attempt) => attempt.status === "fulfilled").length, 1);
+      const candidateCompleted = candidateAttempts.find((attempt) => attempt.status === "fulfilled").value;
+      assert.equal(candidateCompleted.effect.kind, "candidate_asset");
+      const receiptFacts = await adapter.pool.query("SELECT asset_id, direction_index FROM candidate_receipts WHERE task_id = $1", [candidate.id]);
+      assert.equal(receiptFacts.rowCount, 1);
+      assert.equal(receiptFacts.rows[0].direction_index, 1);
+      await assert.rejects(() => adapter.completeTaskLease({ workspaceId: workspace.id, taskId: task.id, workerId: "generation-worker", leaseToken: lease.leaseToken, state: "succeeded", result }));
+      assert.equal((await adapter.listRevisions(owner, workspace.id, project.id)).length, 3);
+      await adapter.close();
+      const restarted = new PostgresControlPlane({ connection: url });
+      await restarted.start();
+      const recoveredCandidate = await restarted.getTask(owner, candidate.id);
+      assert.equal(recoveredCandidate.effect.kind, "candidate_asset");
+      assert.equal((await restarted.pool.query("SELECT count(*)::integer AS count FROM candidate_receipts WHERE task_id = $1", [candidate.id])).rows[0].count, 1);
+      const recoveredRevisions = await restarted.listRevisions(owner, workspace.id, project.id);
+      assert.equal(recoveredRevisions[0].projection.candidates.length, 1);
+      await restarted.close();
     } finally {
       await adapter.close();
     }
