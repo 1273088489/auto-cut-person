@@ -14,18 +14,26 @@ relay 或真实 Provider 已验证的声明。
 
 ```bash
 cd /home/angel/projects/auto-cut2.0/components/infra
-# 若已有旧 .env，先确认它没有被其他测试占用；带 tag-only NEW_API_IMAGE
-# 的旧文件应保留为备份并重新生成，不能用于本次门禁配置。
-if grep -q '^NEW_API_IMAGE=[^=]*@sha256:' .env 2>/dev/null; then :; elif test -f .env; then mv .env .env.pre-nxt013-backup; fi
+# 每次手工测试使用唯一 project、临时 env/secrets 和一组高位端口，
+# 避免与其他 worktree 的 auto-cut-local 容器或 named volume 串用。
+export COMPOSE_PROJECT_NAME="auto-cut-manual-$$"
+export RUNTIME_DIR="/tmp/$COMPOSE_PROJECT_NAME"
+export ENV_FILE="$RUNTIME_DIR/.env"
+base_port=$((20000 + ($$ % 1000) * 10))
+export POSTGRES_PORT=$((base_port + 1))
+export REDIS_PORT=$((base_port + 2))
+export MINIO_API_PORT=$((base_port + 3))
+export MINIO_CONSOLE_PORT=$((base_port + 4))
+export OBJECT_GATEWAY_PORT=$((base_port + 5))
+export GATEWAY_ADAPTER_PORT=$((base_port + 6))
+export CONTROL_PLANE_PORT=$((base_port + 7))
+export MEDIA_WORKER_PORT=$((base_port + 8))
+export WEB_PORT=$((base_port + 9))
 ./scripts/bootstrap.sh
-docker compose --env-file .env \
-  --profile gateway --profile application --profile synthetic \
-  config --quiet
-docker compose --env-file .env \
-  --profile gateway --profile application --profile synthetic \
-  up -d --build --wait
-docker compose --env-file .env \
-  --profile gateway --profile application --profile synthetic ps
+compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$ENV_FILE" -f compose.yaml --profile gateway --profile application --profile synthetic)
+"${compose[@]}" config --quiet
+"${compose[@]}" up -d --build --wait
+"${compose[@]}" ps
 ```
 
 首次构建会下载或构建镜像，可能需要几分钟。期望 `postgres`、`redis`、
@@ -36,12 +44,13 @@ docker compose --env-file .env \
 检查 Web 和对象网关：
 
 ```bash
-curl -fsS http://127.0.0.1:4173/readyz
-curl -kfsS https://127.0.0.1:9443/healthz
+curl -fsS "http://127.0.0.1:${WEB_PORT}/readyz"
+curl -kfsS "https://127.0.0.1:${OBJECT_GATEWAY_PORT}/healthz"
 ```
 
-浏览器打开 `http://127.0.0.1:4173`。对象网关使用本地自签名证书；浏览器若
-首次阻止签名上传或下载，先打开 `https://127.0.0.1:9443/healthz` 并在浏览器
+浏览器打开命令 `echo "http://127.0.0.1:${WEB_PORT}"` 输出的地址。对象网关使用
+本地自签名证书；浏览器若首次阻止签名上传或下载，先打开命令
+`echo "https://127.0.0.1:${OBJECT_GATEWAY_PORT}/healthz"` 输出的地址并在浏览器
 中接受本地证书例外，再回到 Web 页面。不要把该例外或任何 `.runtime/secrets`
 文件用于生产环境。
 
@@ -74,10 +83,8 @@ ffprobe -v error -show_entries format=format_name:stream=index,codec_type,codec_
 查看服务状态和最近日志：
 
 ```bash
-docker compose --env-file .env \
-  --profile gateway --profile application --profile synthetic ps
-docker compose --env-file .env \
-  --profile gateway --profile application --profile synthetic logs --tail=120 \
+"${compose[@]}" ps
+"${compose[@]}" logs --tail=120 \
   control-plane media-worker renderer gateway-adapter object-gateway web
 ```
 
@@ -94,14 +101,13 @@ docker compose --env-file .env \
 结束测试后，在 `components/infra` 目录执行：
 
 ```bash
-docker compose --env-file .env \
-  --profile gateway --profile application --profile synthetic down
+"${compose[@]}" down
 ```
 
-这会停止并移除当前 Compose project 的容器和网络，但保留本地 named volumes
-与 `.runtime` 凭证，便于下次复测。若要从全新空数据开始，先确认不再需要本地
-测试数据后再执行 `down -v`；该操作会删除 PostgreSQL、Redis、MinIO 和网关
-状态卷，属于破坏性清理。
+这会停止并移除本次唯一 Compose project 的容器和网络，但保留它的 named
+volumes 与临时凭证，便于定位失败。确认不再需要这次手工测试的数据后，才可执行
+`"${compose[@]}" down -v` 并删除 `$RUNTIME_DIR`；这两个操作属于破坏性清理，
+不能用于其他 project。
 
 ## 5. 当前范围说明
 
