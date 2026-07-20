@@ -9,7 +9,9 @@ compose_root=""
 compose_env=""
 compose_project=""
 restart_broker_pid=""
-playwright_image=${PLAYWRIGHT_IMAGE:-"mcr.microsoft.com/playwright:v1.61.1-noble@sha256:5b8f294aff9041b7191c34a4bab3ac270157a28774d4b0660e9743297b697e48"}
+reserved_networks=()
+compose_manual="$repo_dir/components/infra/compose.manual.yaml"
+compose_gate="$repo_dir/components/infra/compose.gate.yaml"
 
 stop_restart_broker() {
   if [[ -n "$restart_broker_pid" ]]; then
@@ -24,13 +26,17 @@ cleanup() {
   stop_restart_broker
   if [[ -n "$compose_env" && -f "$compose_env" ]]; then
     if [[ "$exit_status" -ne 0 && -n "$artifact_dir" ]]; then
-      docker compose --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" \
+      docker compose --project-name "$compose_project" --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" -f "$compose_manual" -f "$compose_gate" \
         --profile application --profile gateway --profile synthetic ps > "$artifact_dir/compose-failure-health.log" 2>&1 || true
-      docker compose --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" \
+      docker compose --project-name "$compose_project" --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" -f "$compose_manual" -f "$compose_gate" \
         --profile application --profile gateway --profile synthetic logs --no-color > "$artifact_dir/compose-failure.log" 2>&1 || true
     fi
-    docker compose --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" \
+    docker compose --project-name "$compose_project" --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" -f "$compose_manual" -f "$compose_gate" \
       --profile application --profile gateway --profile synthetic down --volumes --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if ((${#reserved_networks[@]} > 0)); then
+    docker network rm "${reserved_networks[@]}" >/dev/null 2>&1 || true
+    reserved_networks=()
   fi
   if [[ -n "$compose_root" ]]; then
     case "$compose_root" in
@@ -39,6 +45,49 @@ cleanup() {
   fi
 }
 trap cleanup EXIT HUP INT TERM
+
+reserve_gate_networks() {
+  local seed=$1 offset index octet2 octet3 subnet name compose_version failed internal
+  local keys=(app-internal gateway-internal gateway-upstream gateway-access egress-control egress-uplink manual-host-access synthetic-provider-net)
+  local suffixes=(app-internal gateway-internal gateway-upstream gateway-access egress-control egress-uplink manual-host-access synthetic-provider)
+  local variables=(GATE_APP_INTERNAL_SUBNET GATE_GATEWAY_INTERNAL_SUBNET GATE_GATEWAY_UPSTREAM_SUBNET GATE_GATEWAY_ACCESS_SUBNET GATE_EGRESS_CONTROL_SUBNET GATE_EGRESS_UPLINK_SUBNET GATE_MANUAL_HOST_ACCESS_SUBNET SYNTHETIC_PROVIDER_SUBNET)
+  compose_version=$(docker compose version --short)
+  for offset in {0..99}; do
+    octet2=$((100 + ((seed / 250 + offset) % 100)))
+    octet3=$(((seed + offset * 8) % 240))
+    failed=false
+    reserved_networks=()
+    for index in "${!keys[@]}"; do
+      subnet="11.${octet2}.$((octet3 + index)).0/24"
+      name="${compose_project}-${suffixes[$index]}"
+      internal=()
+      if [[ "${keys[$index]}" != "egress-uplink" && "${keys[$index]}" != "manual-host-access" ]]; then internal=(--internal); fi
+      if docker network create --driver bridge "${internal[@]}" --subnet "$subnet" \
+        --label "com.docker.compose.project=${compose_project}" \
+        --label "com.docker.compose.network=${keys[$index]}" \
+        --label "com.docker.compose.version=${compose_version}" \
+        "$name" >/dev/null 2>&1; then
+        reserved_networks+=("$name")
+        printf -v "${variables[$index]}" '%s' "$subnet"
+      else
+        failed=true
+        break
+      fi
+    done
+    if [[ "$failed" == false ]]; then
+      synthetic_provider_subnet=$SYNTHETIC_PROVIDER_SUBNET
+      synthetic_provider_ip="${SYNTHETIC_PROVIDER_SUBNET%0/24}10"
+      export GATE_APP_INTERNAL_SUBNET GATE_GATEWAY_INTERNAL_SUBNET GATE_GATEWAY_UPSTREAM_SUBNET
+      export GATE_GATEWAY_ACCESS_SUBNET GATE_EGRESS_CONTROL_SUBNET GATE_EGRESS_UPLINK_SUBNET
+      export GATE_MANUAL_HOST_ACCESS_SUBNET
+      return 0
+    fi
+    if ((${#reserved_networks[@]} > 0)); then docker network rm "${reserved_networks[@]}" >/dev/null 2>&1 || true; fi
+  done
+  reserved_networks=()
+  printf 'Unable to reserve isolated release-gate networks.\n' >&2
+  return 1
+}
 
 require() {
   command -v "$1" >/dev/null 2>&1 || { printf 'Required tool is missing: %s\n' "$1" >&2; exit 2; }
@@ -95,10 +144,10 @@ run_media_worker_integration() {
 
 run_playwright() {
   local status=0
-  docker run --rm --ipc=host --network "${compose_project}-app-internal" \
-    -v "$repo_dir:/repo" -w /repo/components/e2e \
-    --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=1 -e E2E_BASE_URL=http://web:4173 \
-    "$playwright_image" npm run test:web 2>&1 | tee "$artifact_dir/playwright.log" || status=${PIPESTATUS[0]}
+  (
+    cd "$repo_dir/components/e2e"
+    CI=1 E2E_BASE_URL="http://127.0.0.1:${gate_port}" npm run test:web
+  ) 2>&1 | tee "$artifact_dir/playwright.log" || status=${PIPESTATUS[0]}
   if [[ -d "$repo_dir/components/e2e/test-results" ]]; then
     cp -a "$repo_dir/components/e2e/test-results" "$artifact_dir/playwright-test-results"
   fi
@@ -107,6 +156,10 @@ run_playwright() {
 
 for tool in node npm python3 docker git; do require "$tool"; done
 
+# The gate always allocates a paired synthetic IP/subnet. Do not let an
+# inherited one-sided override leak into component-level Compose checks.
+unset SYNTHETIC_PROVIDER_IP SYNTHETIC_PROVIDER_SUBNET
+
 # Bootstrap one unique dependency stack before black-box PostgreSQL/Redis tests.
 compose_root=$(mktemp -d "${TMPDIR:-/tmp}/auto-cut-release-gate-XXXXXX")
 compose_env="$compose_root/.env"
@@ -114,22 +167,23 @@ compose_project="autocut-gate-$$"
 gate_port=$((20000 + ($$ % 10000)))
 postgres_port=$((gate_port + 7))
 redis_port=$((gate_port + 8))
-synthetic_octet2=$((100 + (($$ / 250) % 100)))
-synthetic_octet3=$((1 + ($$ % 250)))
-synthetic_provider_ip="11.${synthetic_octet2}.${synthetic_octet3}.10"
-synthetic_provider_subnet="11.${synthetic_octet2}.${synthetic_octet3}.0/24"
+reserve_gate_networks "$$"
 renderer_toolchain_dir=${RENDERER_TOOLCHAIN_DIR:-"$repo_dir/components/infra/.runtime/toolchains"}
 if [[ ! -d "$renderer_toolchain_dir" ]]; then renderer_toolchain_dir="$compose_root/runtime/toolchains"; fi
-COMPOSE_PROJECT_NAME="$compose_project" RUNTIME_DIR="$compose_root/runtime" ENV_FILE="$compose_env" \
-  POSTGRES_PORT="$postgres_port" REDIS_PORT="$redis_port" \
-  SYNTHETIC_PROVIDER_IP="$synthetic_provider_ip" SYNTHETIC_PROVIDER_SUBNET="$synthetic_provider_subnet" \
-  RENDERER_TOOLCHAIN_DIR="$renderer_toolchain_dir" \
-  CONTROL_PLANE_PORT=$((gate_port + 1)) MEDIA_WORKER_PORT=$((gate_port + 2)) \
-  GATEWAY_ADAPTER_PORT=$((gate_port + 3)) MINIO_API_PORT=$((gate_port + 4)) \
-  MINIO_CONSOLE_PORT=$((gate_port + 5)) OBJECT_GATEWAY_PORT=$((gate_port + 6)) WEB_PORT="$gate_port" \
-  "$repo_dir/components/infra/scripts/bootstrap.sh" >/dev/null
+# Compose gives the invoking shell precedence over --env-file. Export every
+# gate-owned value so an inherited manual-stack environment cannot redirect
+# ports, runtime paths, or explicitly named networks away from this project.
+export COMPOSE_PROJECT_NAME="$compose_project"
+export RUNTIME_DIR="$compose_root/runtime" ENV_FILE="$compose_env"
+export POSTGRES_PORT="$postgres_port" REDIS_PORT="$redis_port"
+export CONTROL_PLANE_PORT=$((gate_port + 1)) MEDIA_WORKER_PORT=$((gate_port + 2))
+export GATEWAY_ADAPTER_PORT=$((gate_port + 3)) MINIO_API_PORT=$((gate_port + 4))
+export MINIO_CONSOLE_PORT=$((gate_port + 5)) OBJECT_GATEWAY_PORT=$((gate_port + 6)) WEB_PORT="$gate_port"
+export SYNTHETIC_PROVIDER_IP="$synthetic_provider_ip" SYNTHETIC_PROVIDER_SUBNET="$synthetic_provider_subnet"
+export RENDERER_TOOLCHAIN_DIR="$renderer_toolchain_dir"
+"$repo_dir/components/infra/scripts/bootstrap.sh" >/dev/null
 
-compose=(docker compose --project-name "$compose_project" --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml")
+compose=(docker compose --project-name "$compose_project" --env-file "$compose_env" -f "$repo_dir/components/infra/compose.yaml" -f "$compose_manual" -f "$compose_gate")
 "${compose[@]}" up -d --wait postgres redis 2>&1 | tee "$artifact_dir/dependencies-up.log"
 postgres_container=$("${compose[@]}" ps -q postgres)
 redis_container=$("${compose[@]}" ps -q redis)

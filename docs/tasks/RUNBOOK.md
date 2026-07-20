@@ -1,5 +1,7 @@
 # 任务执行手册
 
+> 当前 NXT 工作使用 [next-wave/RUNBOOK.md](next-wave/RUNBOOK.md)。本文件以下 TASK-001 至 TASK-008 内容是首轮历史手册，不应用于 NXT-014 之后的新工作树。
+
 这份手册是 Git Worktree 任务的操作入口。每个任务都使用独立工作树和分支；主仓库只负责检查、合并和同步。
 
 ## 先记住一件事

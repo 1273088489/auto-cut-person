@@ -98,8 +98,10 @@ const TERMINAL_TASKS = new Set<TaskState>(["succeeded", "failed", "cancelled", "
 const normalizeBase = (value: string) => {
   const trimmed = value.trim();
   if (!trimmed) throw new TypeError("baseUrl is required");
-  const parsed = new URL(trimmed);
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) throw new TypeError("baseUrl must not contain credentials or query data");
+  const sameOrigin = trimmed.startsWith("/") && !trimmed.startsWith("//");
+  const parsed = sameOrigin ? new URL(trimmed, "http://same-origin.invalid") : new URL(trimmed);
+  if (!sameOrigin && !["http:", "https:"].includes(parsed.protocol)) throw new TypeError("baseUrl must use HTTP or HTTPS");
+  if (parsed.username || parsed.password || /[?#]/.test(trimmed)) throw new TypeError("baseUrl must not contain credentials or query data");
   return trimmed.replace(/\/$/, "");
 };
 

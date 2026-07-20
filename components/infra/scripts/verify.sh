@@ -19,6 +19,8 @@ for source in "$component_dir/egress-proxy/proxy.py" "$component_dir/egress-prox
     "$source"
 done
 node --check "$component_dir/../renderer/src/runtime.js"
+node --check "$component_dir/object-gateway/server.mjs"
+node --test "$component_dir/object-gateway/cors.test.mjs"
 
 if awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ && length($2) != 0 { found=1 } END { exit !found }' \
   "$component_dir/.env.example"; then

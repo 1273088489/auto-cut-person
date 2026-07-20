@@ -91,8 +91,15 @@ function canonicalRequest(method, url, headers) {
   return [method, url.pathname, query, signedHeaders + "\n", names, UNSIGNED_PAYLOAD].join("\n");
 }
 
+export function deriveSigningKey(secret, date, region, service) {
+  return signingKey(secret, date, region, service);
+}
+
 function signingKey(secret, date, region, service) {
-  return hmac(hmac(hmac(hmac(`AWS4${secret}`, date), region), service), "aws4_request", true);
+  // Each SigV4 derivation step must key off the previous step's raw binary
+  // digest, not its hex encoding. Omitting `raw` on the intermediate HMACs
+  // produces an invalid signing key that every S3 verifier rejects.
+  return hmac(hmac(hmac(hmac(`AWS4${secret}`, date, true), region, true), service, true), "aws4_request", true);
 }
 
 function hmac(key, value, raw = false) {

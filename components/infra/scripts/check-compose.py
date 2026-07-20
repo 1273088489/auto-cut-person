@@ -35,11 +35,17 @@ manual_members = sorted(
     name for name, service in services.items()
     if "manual-host-access" in service.get("networks", {})
 )
+object_gateway_cors = services.get("object-gateway", {}).get("environment", {}).get("OBJECT_GATEWAY_CORS_ORIGINS", "")
+if "*" in [origin.strip() for origin in object_gateway_cors.split(",")]:
+    fail("object gateway CORS must not use a wildcard origin")
 if manual_mode:
     if networks.get("manual-host-access", {}).get("internal"):
         fail("manual-host-access must permit local loopback publishing")
     if manual_members != ["object-gateway", "web"]:
         fail(f"unexpected manual-host-access members: {manual_members}")
+    web_ports = services.get("web", {}).get("ports", [])
+    if len(web_ports) != 1 or object_gateway_cors != f"http://127.0.0.1:{web_ports[0].get('published')}":
+        fail("manual object gateway CORS origin must match the loopback Web origin")
 else:
     if "manual-host-access" in networks or manual_members:
         fail("manual-host-access is allowed only in the manual override")
