@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ControlPlane, ConflictError, UnauthorizedError, ValidationError } from "../src/index.js";
+import { ControlPlane, ConflictError, StaleRevisionError, UnauthorizedError, ValidationError } from "../src/index.js";
 
 const setup = () => {
   const cp = new ControlPlane({ idFactory: (() => { let n = 0; return () => `id-${++n}`; })() });
@@ -267,4 +267,21 @@ test("export gate rejects rejected decisions and demoted approvers", () => {
     workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
     approvalId: approved.id, idempotencyKey: "subject-demoted-export"
   }), ConflictError);
+});
+
+test("project generation fences brief updates and queues only current workspace tasks", () => {
+  const { cp: controlPlane, owner, workspace } = setup();
+  const project = controlPlane.createProject(owner, { workspaceId: workspace.id, name: "Brief" });
+  const first = controlPlane.createRevision(owner, { workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "generation-revision-001" });
+  const brief = { industry: { value: "custom", customLabel: "retail" }, creativePurpose: { value: "promotion" }, targetAudience: "customers", primaryMessage: "Synthetic message" };
+  const updated = controlPlane.updateProject(owner, { workspaceId: workspace.id, projectId: project.id, description: "User source", brief, expectedVersion: 2, idempotencyKey: "generation-update-001" });
+  assert.equal(updated.currentRevision.revisionVersion, 2);
+  assert.equal(updated.currentRevision.fencingToken, 3);
+  assert.deepEqual(updated.brief, brief);
+  assert.throws(() => controlPlane.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "storyboard_generation", revisionId: first.id, revisionVersion: 1, fencingToken: 2, provider: { provider: "deepseek", model: "deepseek-v4-flash" }, idempotencyKey: "generation-stale-001" }), StaleRevisionError);
+  const storyboard = controlPlane.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "storyboard_generation", revisionId: updated.currentRevision.revisionId, revisionVersion: 2, fencingToken: 3, provider: { provider: "deepseek", model: "deepseek-v4-flash" }, idempotencyKey: "generation-storyboard-001" });
+  assert.equal(storyboard.operation, "storyboard_generation");
+  assert.throws(() => controlPlane.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "candidate_generation", revisionId: updated.currentRevision.revisionId, revisionVersion: 2, fencingToken: 3, provider: { provider: "agnes", model: "agnes-video-v2.0" }, storyboardTaskId: storyboard.id, directionIndex: 0, idempotencyKey: "generation-candidate-001" }), ValidationError);
+  assert.equal(controlPlane.listGenerationCapabilities(owner, workspace.id).some((entry) => entry.provider === "deepseek"), true);
+  assert.throws(() => controlPlane.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "description_suggestion", revisionId: updated.currentRevision.revisionId, revisionVersion: 2, fencingToken: 3, provider: { provider: "unknown", model: "unknown-v1" }, idempotencyKey: "generation-unsupported-001" }), ConflictError);
 });

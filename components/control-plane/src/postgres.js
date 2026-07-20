@@ -25,6 +25,7 @@ const FORBIDDEN_PERSISTED_KEYS = new Set([
   "headers", "providerheaders", "providerpayload", "providerresponse",
   "rawproviderresponse", "signedproviderurl", "signedurl", "resulturl"
 ]);
+const DEFAULT_GENERATION_CAPABILITIES = [{ provider: "deepseek", capabilities: [{ kind: "llm", models: ["deepseek-v4-flash"], operations: ["submit", "status", "result"], features: ["text_only", "structured_json", "non_streaming"], limits: { text_only: true, streaming: false } }] }, { provider: "agnes", capabilities: [{ kind: "video", models: ["agnes-video-v2.0"], operations: ["submit", "status", "result"], features: ["text_to_video", "polling_only"], limits: { polling_only: true } }] }];
 
 export function createPostgresPool(config = {}) {
   return new Pool({
@@ -47,7 +48,8 @@ export class PostgresControlPlane {
     idFactory = () => randomUUID(),
     clock = () => new Date().toISOString(),
     signObjectUrl = syntheticObjectSigner,
-    objectStore = null
+    objectStore = null,
+    generationCapabilities = DEFAULT_GENERATION_CAPABILITIES
   } = {}) {
     if (pool && connection) throw new TypeError("Provide pool or connection, not both");
     this.pool = pool ?? createPostgresPool({ ...poolOptions, ...(connection ? { connectionString: connection } : {}) });
@@ -61,6 +63,7 @@ export class PostgresControlPlane {
         : objectStore.downloadUrl(objectKey)
       : signObjectUrl;
     this.ready = false;
+    this.generationCapabilities = structuredClone(generationCapabilities);
     this.startPromise = null;
     this.closePromise = null;
     this.pool.on("error", () => {
@@ -272,22 +275,76 @@ export class PostgresControlPlane {
     return result.rows.map((row) => ({ workspaceId: row.workspace_id, role: row.role }));
   }
 
-  async createProject(actor, { workspaceId, name, description = "", idempotencyKey } = {}) {
+  async listGenerationCapabilities(actor, workspaceId) {
+    await this._workspace(this.pool, actor, required(workspaceId, "workspaceId"));
+    return structuredClone(this.generationCapabilities);
+  }
+
+  async createProject(actor, { workspaceId, name, description = "", brief = null, idempotencyKey } = {}) {
     const id = required(workspaceId, "workspaceId");
     const safeName = required(name, "name");
     return this._idempotent({
       tenantScope: id, workspaceId: id, operationScope: "project.create", key: idempotencyKey,
-      input: { name: safeName, description }, resourceType: "project"
+      input: { name: safeName, description, brief }, resourceType: "project"
     }, async (client) => {
       await this._workspace(client, actor, id);
       const result = await client.query(`
-        INSERT INTO projects(id, workspace_id, name, description)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO projects(id, workspace_id, name, description, brief)
+        VALUES ($1, $2, $3, $4, $5::jsonb)
         RETURNING *
-      `, [`project_${this.idFactory()}`, id, safeName, description]);
+      `, [`project_${this.idFactory()}`, id, safeName, projectDescription(description), JSON.stringify(normalizeBrief(brief))]);
       const project = projectRow(result.rows[0]);
       await this._record(client, actor, id, "project.created", "project", project.id);
       return project;
+    });
+  }
+
+  async updateProject(actor, { workspaceId, projectId, description, brief, expectedVersion, idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    const projectIdValue = required(projectId, "projectId");
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) throw new ValidationError("expectedVersion is required");
+    const safeDescription = projectDescription(description);
+    const safeBrief = normalizeBrief(brief);
+    return this._idempotent({ tenantScope: workspace, workspaceId: workspace, operationScope: `project.update:${projectIdValue}`, key: idempotencyKey,
+      input: { description: safeDescription, brief: safeBrief, expectedVersion }, resourceType: "project" }, async (client) => {
+      await this._workspace(client, actor, workspace);
+      const locked = await client.query("SELECT * FROM projects WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [workspace, projectIdValue]);
+      if (locked.rowCount === 0) throw new ResourceNotFoundError();
+      if (locked.rows[0].version !== expectedVersion) throw new StaleRevisionError();
+      const revision = await client.query(`INSERT INTO revisions(id, workspace_id, project_id, version, manifest)
+        VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING *`, [`revision_${this.idFactory()}`, workspace, projectIdValue, expectedVersion, JSON.stringify({ description: safeDescription, brief: safeBrief })]);
+      const updated = await client.query(`UPDATE projects SET description = $3, brief = $4::jsonb, version = version + 1,
+        current_revision_id = $5, current_revision_version = $6 WHERE workspace_id = $1 AND id = $2 RETURNING *`, [workspace, projectIdValue, safeDescription, JSON.stringify(safeBrief), revision.rows[0].id, expectedVersion]);
+      await this._invalidateRevisionArtifacts(client, actor, workspace, projectIdValue, revision.rows[0].id);
+      await this._record(client, actor, workspace, "project.updated", "project", projectIdValue, { revisionId: revision.rows[0].id });
+      return projectRow(updated.rows[0]);
+    });
+  }
+
+  async createGenerationTask(actor, { workspaceId, projectId, operation, revisionId, revisionVersion, fencingToken, provider, storyboardTaskId = null, directionIndex = null, idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    const project = required(projectId, "projectId");
+    const revision = required(revisionId, "revisionId");
+    if (!['description_suggestion', 'storyboard_generation', 'candidate_generation'].includes(operation)) throw new ValidationError("operation is invalid");
+    if (!Number.isInteger(revisionVersion) || !Number.isInteger(fencingToken)) throw new ValidationError("revision fence is invalid");
+    if (!isPlainObject(provider) || typeof provider.provider !== "string" || typeof provider.model !== "string") throw new ValidationError("provider is invalid");
+    if (!this.generationCapabilities.some((declaration) => declaration.provider === provider.provider && declaration.capabilities.some((capability) => capability.kind === (operation === "candidate_generation" ? "video" : "llm") && capability.models.includes(provider.model) && capability.operations.includes("submit")))) throw new ConflictError("provider capability is not declared", "UNSUPPORTED_CAPABILITY");
+    return this._idempotent({ tenantScope: workspace, workspaceId: workspace, operationScope: `generation.${operation}`, key: idempotencyKey,
+      input: { project, revision, revisionVersion, fencingToken, provider, storyboardTaskId, directionIndex }, resourceType: "task" }, async (client) => {
+      await this._workspace(client, actor, workspace);
+      const current = await client.query(`SELECT p.version FROM projects p JOIN revisions r ON r.workspace_id = p.workspace_id AND r.project_id = p.id
+        WHERE p.workspace_id = $1 AND p.id = $2 AND r.id = $3 AND r.version = $4 FOR UPDATE OF p`, [workspace, project, revision, revisionVersion]);
+      if (current.rowCount === 0) throw new ResourceNotFoundError();
+      if (current.rows[0].version !== fencingToken) throw new StaleRevisionError();
+      if (operation === 'candidate_generation') {
+        const storyboard = await client.query("SELECT 1 FROM tasks WHERE workspace_id = $1 AND id = $2 AND operation = 'storyboard_generation' AND status = 'succeeded'", [workspace, required(storyboardTaskId, "storyboardTaskId")]);
+        if (storyboard.rowCount === 0 || !Number.isInteger(directionIndex) || directionIndex < 0 || directionIndex > 2) throw new ValidationError("candidate input is invalid");
+      }
+      const result = await client.query(`INSERT INTO tasks(id, workspace_id, project_id, revision_id, type, idempotency_key, timeout_seconds, deadline_at, status, status_reference, input, operation, revision_version, fencing_token)
+        VALUES ($1,$2,$3,$4,'generation',$5,900,now() + interval '900 seconds','queued',$6::jsonb,$7::jsonb,$8,$9,$10) RETURNING *`,
+      [`task_${this.idFactory()}`, workspace, project, revision, idempotencyKey, JSON.stringify({ state: 'queued', source: 'control-plane', updatedAt: this.clock() }), JSON.stringify({ provider, storyboardTaskId, directionIndex }), operation, revisionVersion, fencingToken]);
+      await this._record(client, actor, workspace, "task.created", "task", result.rows[0].id, { operation });
+      return taskRow(result.rows[0]);
     });
   }
 
@@ -333,7 +390,7 @@ export class PostgresControlPlane {
         VALUES ($1, $2, $3, $4, $5::jsonb)
         RETURNING *
       `, [`revision_${this.idFactory()}`, workspace, project, currentVersion, JSON.stringify(safeManifest)]);
-      await client.query("UPDATE projects SET version = version + 1 WHERE workspace_id = $1 AND id = $2", [workspace, project]);
+      await client.query("UPDATE projects SET version = version + 1, current_revision_id = $3, current_revision_version = $4 WHERE workspace_id = $1 AND id = $2", [workspace, project, result.rows[0].id, currentVersion]);
       const revision = revisionRow(result.rows[0]);
       await this._record(client, actor, workspace, "revision.created", "revision", revision.id, { projectId: project, version: revision.version });
       await this._invalidateRevisionArtifacts(client, actor, workspace, project, revision.id);
@@ -990,7 +1047,7 @@ export class PostgresControlPlane {
     const safeResult = result === null ? null : projectPersistableData(result);
     const safeError = error === null ? null : sanitizeErrorContract(error);
     const completed = await this._transaction(async (client) => {
-      const currentTask = await client.query("SELECT type FROM tasks WHERE workspace_id = $1 AND id = $2 AND status = 'in_progress' AND lease_owner = $3 AND lease_token = $4::bigint FOR UPDATE", [workspace, id, worker, token]);
+      const currentTask = await client.query("SELECT * FROM tasks WHERE workspace_id = $1 AND id = $2 AND status = 'in_progress' AND lease_owner = $3 AND lease_token = $4::bigint FOR UPDATE", [workspace, id, worker, token]);
       if (currentTask.rowCount === 0) {
         await this._sweepExpiredTasks(client, workspace);
         return null;
@@ -1001,6 +1058,27 @@ export class PostgresControlPlane {
         detail: safeError,
         updatedAt: new Date().toISOString()
       };
+      let effect = null;
+      let candidateReceipt = null;
+      if (state === "succeeded" && currentTask.rows[0].operation !== null) {
+        const task = taskRow(currentTask.rows[0]);
+        effect = generationSuccessEffect(task, safeResult);
+        const project = await client.query("SELECT * FROM projects WHERE workspace_id = $1 AND id = $2 FOR UPDATE", [workspace, task.projectId]);
+        if (project.rowCount === 0 || project.rows[0].version !== task.fencingToken || project.rows[0].current_revision_id !== task.revisionId || project.rows[0].current_revision_version !== task.revisionVersion) throw new StaleRevisionError();
+        const revisionId = `revision_${this.idFactory()}`;
+        if (effect.kind === "candidate_asset") {
+          const assetId = `asset_${this.idFactory()}`;
+          const receiptId = `candidate_receipt_${this.idFactory()}`;
+          await client.query("INSERT INTO assets(id, workspace_id, project_id, kind, metadata, status) VALUES ($1,$2,$3,'video',$4::jsonb,'ready')", [assetId, workspace, task.projectId, JSON.stringify({ candidate: effect._candidate })]);
+          candidateReceipt = { receiptId, assetId, receipt: effect._receipt };
+          effect = { kind: "candidate_asset", candidate_asset_id: assetId, receipt_id: receiptId, revision_id: revisionId, revision_version: project.rows[0].version, fencing_token: project.rows[0].version + 1, storyboard_task_id: task.input.storyboardTaskId, direction_index: task.input.directionIndex };
+        }
+        const manifest = generationRevisionManifest(task, effect);
+        await client.query("INSERT INTO revisions(id, workspace_id, project_id, version, manifest) VALUES ($1,$2,$3,$4,$5::jsonb)", [revisionId, workspace, task.projectId, project.rows[0].version, JSON.stringify(manifest)]);
+        if (candidateReceipt) await client.query("INSERT INTO candidate_receipts(id, workspace_id, task_id, revision_id, asset_id, storyboard_task_id, direction_index, receipt) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)", [candidateReceipt.receiptId, workspace, task.id, revisionId, candidateReceipt.assetId, task.input.storyboardTaskId, task.input.directionIndex, JSON.stringify(candidateReceipt.receipt)]);
+        await client.query("UPDATE projects SET version = version + 1, current_revision_id = $3, current_revision_version = $4 WHERE workspace_id = $1 AND id = $2", [workspace, task.projectId, revisionId, project.rows[0].version]);
+        await this._invalidateRevisionArtifacts(client, { userId: worker }, workspace, task.projectId, revisionId);
+      }
       let previewAssetId = state === "succeeded" && currentTask.rows[0].type === "render" && isPlainObject(safeResult)
         ? (safeResult.preview_asset_id ?? safeResult.output_asset_id ?? null) : null;
       let renderReceiptId = null;
@@ -1051,6 +1129,7 @@ export class PostgresControlPlane {
             output_asset_id = COALESCE($10, output_asset_id),
             render_receipt = CASE WHEN $10 IS NOT NULL THEN $11::jsonb ELSE render_receipt END,
             output_provenance = CASE WHEN $10 IS NOT NULL THEN $12::jsonb ELSE output_provenance END,
+            effect = $13::jsonb,
             lease_owner = NULL, lease_expires_at = NULL
         WHERE workspace_id = $1 AND id = $2 AND status = 'in_progress'
           AND lease_owner = $3 AND lease_token = $4::bigint
@@ -1061,7 +1140,7 @@ export class PostgresControlPlane {
         workspace, id, worker, token, true, state, JSON.stringify(statusReference),
         JSON.stringify(safeResult), JSON.stringify(safeError), previewAssetId,
         JSON.stringify(isPlainObject(safeResult) ? safeResult.render_receipt ?? safeResult.receipt ?? null : null),
-        JSON.stringify(outputProvenance)
+        JSON.stringify(outputProvenance), JSON.stringify(effect)
       ]);
       if (updated.rowCount === 0) {
         await this._sweepExpiredTasks(client, workspace);
@@ -1634,7 +1713,8 @@ function membershipRow(row) {
 }
 
 function projectRow(row) {
-  return { id: row.id, workspaceId: row.workspace_id, name: row.name, description: row.description, version: row.version, createdAt: iso(row.created_at) };
+  const currentRevision = row.current_revision_id ? { revisionId: row.current_revision_id, revisionVersion: row.current_revision_version, fencingToken: row.version } : undefined;
+  return { id: row.id, workspaceId: row.workspace_id, name: row.name, description: row.description, brief: row.brief ?? null, currentRevision, version: row.version, createdAt: iso(row.created_at) };
 }
 
 function revisionRow(row) {
@@ -1667,6 +1747,9 @@ function taskRow(row) {
     workspaceId: row.workspace_id,
     projectId: row.project_id,
     revisionId: row.revision_id,
+    revisionVersion: row.revision_version ?? null,
+    fencingToken: row.fencing_token ?? null,
+    operation: row.operation ?? null,
     parentTaskId: row.parent_task_id,
     templateId: row.template_id,
     type: row.type,
@@ -1685,6 +1768,7 @@ function taskRow(row) {
     updatedAt: iso(row.updated_at)
   };
   if (row.result !== null && row.result !== undefined) task.result = row.result;
+  if (row.effect !== null && row.effect !== undefined) task.effect = row.effect;
   if (row.error !== null && row.error !== undefined) task.error = row.error;
   return task;
 }
@@ -1720,6 +1804,65 @@ function auditRow(row) {
     action: row.action, entityType: row.entity_type, entityId: row.entity_id,
     metadata: row.metadata, createdAt: iso(row.created_at)
   };
+}
+
+function projectDescription(value) {
+  if (typeof value !== "string" || value.length > 2000) throw new ValidationError("description is invalid");
+  return value;
+}
+
+function normalizeBrief(value) {
+  if (value === null || value === undefined) return null;
+  if (!isPlainObject(value)) throw new ValidationError("brief must be an object");
+  const category = (name) => {
+    const item = value[name];
+    if (!isPlainObject(item) || typeof item.value !== "string" || item.value.length < 1 || item.value.length > 100) throw new ValidationError(`brief.${name} is invalid`);
+    if (item.value === "custom") {
+      if (typeof item.customLabel !== "string" || item.customLabel.length < 1 || item.customLabel.length > 100) throw new ValidationError(`brief.${name}.customLabel is invalid`);
+      return { value: item.value, customLabel: item.customLabel };
+    }
+    if (item.customLabel !== undefined) throw new ValidationError(`brief.${name}.customLabel is invalid`);
+    return { value: item.value };
+  };
+  for (const key of ["targetAudience", "primaryMessage"]) {
+    if (typeof value[key] !== "string" || value[key].length < 1 || value[key].length > 1000) throw new ValidationError(`brief.${key} is invalid`);
+  }
+  return { industry: category("industry"), creativePurpose: category("creativePurpose"), targetAudience: value.targetAudience, primaryMessage: value.primaryMessage };
+}
+
+function generationSuccessEffect(task, result) {
+  if (!isPlainObject(result)) throw new ValidationError("generation result must be an object");
+  if (task.operation === "description_suggestion") {
+    const suggestion = result.suggestion ?? result;
+    if (!isPlainObject(suggestion) || typeof suggestion.base_description !== "string" || suggestion.base_description.length > 2000 || typeof suggestion.suggested_description !== "string" || suggestion.suggested_description.length < 1 || suggestion.suggested_description.length > 2000) throw new ValidationError("description suggestion is invalid");
+    return { kind: "description_suggestion", suggestion: { base_description: suggestion.base_description, suggested_description: suggestion.suggested_description } };
+  }
+  if (task.operation === "storyboard_generation") {
+    const storyboard = result.storyboard ?? result;
+    if (!isPlainObject(storyboard) || !Array.isArray(storyboard.scenes) || storyboard.scenes.length !== 4 || !Array.isArray(storyboard.directions) || storyboard.directions.length !== 3) throw new ValidationError("storyboard result requires four scenes and three directions");
+    const scenes = storyboard.scenes.map((scene) => {
+      if (!isPlainObject(scene) || Object.keys(scene).some((key) => !["purpose", "duration_seconds", "visual", "narration"].includes(key)) || typeof scene.purpose !== "string" || scene.purpose.length < 1 || scene.purpose.length > 100 || !Number.isInteger(scene.duration_seconds) || scene.duration_seconds < 1 || scene.duration_seconds > 60 || typeof scene.visual !== "string" || scene.visual.length < 1 || scene.visual.length > 2000 || typeof scene.narration !== "string" || scene.narration.length > 2000) throw new ValidationError("storyboard scene is invalid");
+      return { purpose: scene.purpose, duration_seconds: scene.duration_seconds, visual: scene.visual, narration: scene.narration };
+    });
+    const directions = storyboard.directions.map((direction) => {
+      if (!isPlainObject(direction) || Object.keys(direction).some((key) => !["label", "summary", "mood"].includes(key)) || typeof direction.label !== "string" || direction.label.length < 1 || direction.label.length > 100 || typeof direction.summary !== "string" || direction.summary.length < 1 || direction.summary.length > 1000 || typeof direction.mood !== "string" || direction.mood.length < 1 || direction.mood.length > 100) throw new ValidationError("storyboard direction is invalid");
+      return { label: direction.label, summary: direction.summary, mood: direction.mood };
+    });
+    return { kind: "storyboard", storyboard: { scenes, directions } };
+  }
+  if (task.operation === "candidate_generation") {
+    const candidate = result.candidate;
+    const receipt = result.receipt;
+    if (!isPlainObject(candidate) || Object.keys(candidate).some((key) => !["name", "summary", "duration", "mood"].includes(key)) || typeof candidate.name !== "string" || candidate.name.length < 1 || candidate.name.length > 200 || typeof candidate.summary !== "string" || candidate.summary.length < 1 || candidate.summary.length > 2000 || typeof candidate.duration !== "string" || candidate.duration.length > 50 || typeof candidate.mood !== "string" || candidate.mood.length < 1 || candidate.mood.length > 100 || !isPlainObject(receipt)) throw new ValidationError("candidate result is invalid");
+    return { kind: "candidate_asset", _candidate: candidate, _receipt: receipt };
+  }
+  throw new ValidationError("generation operation is invalid");
+}
+
+function generationRevisionManifest(task, effect) {
+  if (effect.kind === "description_suggestion") return { description_suggestion: effect.suggestion };
+  if (effect.kind === "candidate_asset") return { projection: { scenes: [], candidates: [{ id: effect.candidate_asset_id, name: "candidate", summary: "", duration: "", mood: "" }] } };
+  return { projection: { scenes: effect.storyboard.scenes.map((scene, index) => ({ id: `scene-${index + 1}`, purpose: scene.purpose, duration: `${scene.duration_seconds}s`, visual: scene.visual, narration: scene.narration })), candidates: effect.storyboard.directions.map((direction, index) => ({ id: `direction-${index + 1}`, name: direction.label, summary: direction.summary, duration: "", mood: direction.mood })) } };
 }
 
 function pageLimit(value) {

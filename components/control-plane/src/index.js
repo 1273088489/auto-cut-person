@@ -14,6 +14,7 @@ import {
 
 const PUBLIC_ERROR_CODES = new Set(SANITIZER_POLICY.public_error_codes);
 const TASK_DETAIL_FIELDS = new Set(["code", "message", "retryable", "stage", "percent", "operation", "attempt", "provider_status", "request_id"]);
+const DEFAULT_GENERATION_CAPABILITIES = [{ provider: "deepseek", capabilities: [{ kind: "llm", models: ["deepseek-v4-flash"], operations: ["submit", "status", "result"], features: ["text_only", "structured_json", "non_streaming"], limits: { text_only: true, streaming: false } }] }, { provider: "agnes", capabilities: [{ kind: "video", models: ["agnes-video-v2.0"], operations: ["submit", "status", "result"], features: ["text_to_video", "polling_only"], limits: { polling_only: true } }] }];
 
 export class ControlPlaneError extends Error {
   constructor(message, code, publicCode = "INTERNAL_ERROR") {
@@ -105,7 +106,7 @@ const required = (value, field) => {
  * NXT-004 can replace storage while preserving these operations.
  */
 export class ControlPlane {
-  constructor({ clock = nowIso, idFactory = () => randomUUID(), signObjectUrl = syntheticObjectSigner, objectStore = null } = {}) {
+  constructor({ clock = nowIso, idFactory = () => randomUUID(), signObjectUrl = syntheticObjectSigner, objectStore = null, generationCapabilities = DEFAULT_GENERATION_CAPABILITIES } = {}) {
     this.clock = clock;
     this.idFactory = idFactory;
     this.objectStore = objectStore;
@@ -126,6 +127,8 @@ export class ControlPlane {
     this.idempotencyRecords = new Map();
     this.auditRecords = [];
     this.usageReferences = [];
+    this.candidateReceipts = [];
+    this.generationCapabilities = clone(generationCapabilities);
   }
 
   _actor(actor) {
@@ -205,14 +208,15 @@ export class ControlPlane {
     return clone(membership);
   }
 
-  createProject(actor, { workspaceId, name, description = "", idempotencyKey } = {}) {
+  createProject(actor, { workspaceId, name, description = "", brief = null, idempotencyKey } = {}) {
     this._workspace(actor, required(workspaceId, "workspaceId"));
-    return this._idempotent(`project:create:${workspaceId}`, idempotencyKey, { name, description }, () => {
+    return this._idempotent(`project:create:${workspaceId}`, idempotencyKey, { name, description, brief }, () => {
       const project = {
         id: `project_${this.idFactory()}`,
         workspaceId,
         name: required(name, "name"),
-        description,
+        description: projectDescription(description),
+        brief: normalizeBrief(brief),
         version: 1,
         createdAt: this.clock()
       };
@@ -220,6 +224,46 @@ export class ControlPlane {
       this._record(actor, workspaceId, "project.created", "project", project.id);
       return project;
     });
+  }
+
+  updateProject(actor, { workspaceId, projectId, description, brief, expectedVersion, idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    this._workspace(actor, workspace);
+    const project = this.projects.get(required(projectId, "projectId"));
+    if (!project || project.workspaceId !== workspace) throw new ResourceNotFoundError();
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) throw new ValidationError("expectedVersion is required");
+    return this._idempotent(`project:update:${workspace}:${project.id}`, idempotencyKey, { description, brief, expectedVersion }, () => {
+      if (project.version !== expectedVersion) throw new StaleRevisionError();
+      project.description = projectDescription(description);
+      project.brief = normalizeBrief(brief);
+      project.version += 1;
+      const revision = {
+        id: `revision_${this.idFactory()}`, workspaceId: workspace, projectId: project.id,
+        version: [...this.revisions.values()].filter((value) => value.projectId === project.id).length + 1,
+        manifest: { description: project.description, brief: clone(project.brief) }, createdAt: this.clock()
+      };
+      this.revisions.set(revision.id, revision);
+      project.currentRevision = { revisionId: revision.id, revisionVersion: revision.version, fencingToken: project.version };
+      this._record(actor, workspace, "project.updated", "project", project.id, { revisionId: revision.id });
+      return clone(project);
+    });
+  }
+
+  createGenerationTask(actor, { workspaceId, projectId, operation, revisionId, revisionVersion, fencingToken, provider, storyboardTaskId = null, directionIndex = null, idempotencyKey } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    this._workspace(actor, workspace);
+    if (!['description_suggestion', 'storyboard_generation', 'candidate_generation'].includes(operation)) throw new ValidationError("operation is invalid");
+    const project = this.projects.get(required(projectId, "projectId"));
+    const revision = this.revisions.get(required(revisionId, "revisionId"));
+    if (!project || !revision || project.workspaceId !== workspace || revision.projectId !== project.id) throw new ResourceNotFoundError();
+    if (!project.currentRevision || project.currentRevision.revisionId !== revision.id || project.currentRevision.revisionVersion !== revisionVersion || project.currentRevision.fencingToken !== fencingToken) throw new StaleRevisionError();
+    if (!provider || typeof provider.provider !== 'string' || typeof provider.model !== 'string') throw new ValidationError("provider is invalid");
+    if (!this.generationCapabilities.some((declaration) => declaration.provider === provider.provider && declaration.capabilities.some((capability) => capability.kind === (operation === "candidate_generation" ? "video" : "llm") && capability.models.includes(provider.model) && capability.operations.includes("submit")))) throw new ConflictError("provider capability is not declared", "UNSUPPORTED_CAPABILITY");
+    const storyboardTask = storyboardTaskId === null ? null : this.tasks.get(storyboardTaskId);
+    if (operation === 'candidate_generation' && (!storyboardTask || storyboardTask.workspaceId !== workspace || storyboardTask.operation !== 'storyboard_generation' || storyboardTask.status !== 'succeeded' || !Number.isInteger(directionIndex) || directionIndex < 0 || directionIndex > 2)) throw new ValidationError("candidate input is invalid");
+    return this.createTask(actor, { workspaceId: workspace, projectId: project.id, revisionId: revision.id, type: 'generation', idempotencyKey,
+      input: { operation, provider: { provider: provider.provider, model: provider.model }, storyboardTaskId, directionIndex },
+      generation: { operation, revisionVersion, fencingToken, storyboardTaskId, directionIndex } });
   }
 
   getProject(actor, projectId) {
@@ -247,6 +291,11 @@ export class ControlPlane {
       .map(({ workspaceId, role }) => ({ workspaceId, role })));
   }
 
+  listGenerationCapabilities(actor, workspaceId) {
+    this._workspace(actor, required(workspaceId, "workspaceId"));
+    return clone(this.generationCapabilities);
+  }
+
   createRevision(actor, { workspaceId, projectId, manifest, expectedVersion = null, idempotencyKey } = {}) {
     this._workspace(actor, required(workspaceId, "workspaceId"));
     const project = this.projects.get(required(projectId, "projectId"));
@@ -265,6 +314,11 @@ export class ControlPlane {
       };
       project.version += 1;
       this.revisions.set(revision.id, revision);
+      project.currentRevision = {
+        revisionId: revision.id,
+        revisionVersion: revision.version,
+        fencingToken: project.version
+      };
       this._record(actor, workspaceId, "revision.created", "revision", revision.id, { projectId, version: revision.version });
       this._invalidateRevisionArtifacts(actor, workspaceId, projectId, revision.id);
       return revision;
@@ -460,7 +514,8 @@ export class ControlPlane {
     progress = null,
     stages = [],
     mediaAssetId = null,
-    previewAssetId = null
+    previewAssetId = null,
+    generation = null
   } = {}) {
     this._workspace(actor, required(workspaceId, "workspaceId"));
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1) throw new ValidationError("timeoutSeconds must be a positive integer");
@@ -515,6 +570,11 @@ export class ControlPlane {
         stages: taskStages(stages),
         mediaAssetId: mediaAssetId === null ? null : required(mediaAssetId, "mediaAssetId"),
         previewAssetId: previewAssetId === null ? null : required(previewAssetId, "previewAssetId"),
+        operation: generation?.operation ?? null,
+        revisionVersion: generation?.revisionVersion ?? null,
+        fencingToken: generation?.fencingToken ?? null,
+        storyboardTaskId: generation?.storyboardTaskId ?? null,
+        directionIndex: generation?.directionIndex ?? null,
         createdAt: this.clock(),
         updatedAt: this.clock()
       };
@@ -624,6 +684,55 @@ export class ControlPlane {
     }
     task.updatedAt = this.clock();
     this._record(actor, task.workspaceId, `task.${nextState}`, "task", task.id, { source: safeSource, detail: safeDetail });
+    return taskForApi(task);
+  }
+
+  claimTask({ workspaceId = null, workerId, taskType = "generation", leaseSeconds = 60 } = {}) {
+    const worker = required(workerId, "workerId");
+    if (!Number.isInteger(leaseSeconds) || leaseSeconds < 1) throw new ValidationError("leaseSeconds is invalid");
+    const task = [...this.tasks.values()].find((value) => value.type === taskType && value.status === "queued" && (workspaceId === null || value.workspaceId === workspaceId));
+    if (!task) return null;
+    task.status = "in_progress";
+    task.leaseOwner = worker;
+    task.leaseToken = (task.leaseToken ?? 0) + 1;
+    task.leaseExpiresAt = new Date(new Date(this.clock()).getTime() + leaseSeconds * 1000).toISOString();
+    task.updatedAt = this.clock();
+    return { ...taskForApi(task), leaseOwner: worker, leaseToken: String(task.leaseToken), leaseExpiresAt: task.leaseExpiresAt };
+  }
+
+  completeTaskLease({ workspaceId, taskId, workerId, leaseToken, state, result = null, error = null } = {}) {
+    const workspace = required(workspaceId, "workspaceId");
+    const task = this.tasks.get(required(taskId, "taskId"));
+    if (!task || task.workspaceId !== workspace || task.status !== "in_progress" || task.leaseOwner !== required(workerId, "workerId") || String(task.leaseToken) !== String(leaseToken) || Date.parse(task.leaseExpiresAt) <= Date.parse(this.clock())) throw new ConflictError("task lease is stale", "INVALID_STATE_TRANSITION");
+    if (!TERMINAL_TASK_STATES.has(state)) throw new ValidationError("lease completion requires a terminal state");
+    let effect = null;
+    if (state === "succeeded" && task.operation) {
+      effect = memoryGenerationEffect(task, result);
+      const project = this.projects.get(task.projectId);
+      if (!project || !project.currentRevision || project.currentRevision.revisionId !== task.revisionId || project.currentRevision.revisionVersion !== task.revisionVersion || project.currentRevision.fencingToken !== task.fencingToken) throw new StaleRevisionError();
+      if (effect.kind === "candidate_asset") {
+        const assetId = `asset_${this.idFactory()}`;
+        const receiptId = `candidate_receipt_${this.idFactory()}`;
+        this.assets.set(assetId, { id: assetId, workspaceId: workspace, projectId: task.projectId, kind: "video", metadata: { candidate: clone(effect._candidate) }, status: "ready", contentType: null, byteSize: null, createdAt: this.clock() });
+        effect = { kind: "candidate_asset", candidate_asset_id: assetId, receipt_id: receiptId, revision_id: null, revision_version: project.version, fencing_token: project.version + 1, storyboard_task_id: task.storyboardTaskId, direction_index: task.directionIndex };
+        this.candidateReceipts.push({ id: receiptId, workspaceId: workspace, taskId: task.id, assetId, storyboardTaskId: task.storyboardTaskId, directionIndex: task.directionIndex, receipt: clone(result.receipt) });
+      }
+      const revision = { id: `revision_${this.idFactory()}`, workspaceId: workspace, projectId: task.projectId,
+        version: [...this.revisions.values()].filter((value) => value.projectId === task.projectId).length + 1,
+        manifest: memoryGenerationManifest(effect), createdAt: this.clock() };
+      this.revisions.set(revision.id, revision);
+      if (effect?.kind === "candidate_asset") effect.revision_id = revision.id;
+      project.version += 1;
+      project.currentRevision = { revisionId: revision.id, revisionVersion: revision.version, fencingToken: project.version };
+    }
+    task.status = state;
+    task.effect = effect;
+    task.result = effect;
+    task.error = state === "succeeded" ? null : projectTaskDetail(error);
+    task.leaseOwner = null;
+    task.leaseExpiresAt = null;
+    task.updatedAt = this.clock();
+    this._record({ userId: workerId }, workspace, `task.${state}`, "task", task.id, { leaseToken: String(leaseToken) });
     return taskForApi(task);
   }
 
@@ -879,6 +988,55 @@ function boundedRequired(value, field, maxLength) {
   const result = required(value, field);
   if (result.length > maxLength) throw new ValidationError(`${field} is too long`);
   return result;
+}
+
+function projectDescription(value) {
+  if (typeof value !== "string" || value.length > 2000) throw new ValidationError("description is invalid");
+  return value;
+}
+
+function normalizeBrief(value) {
+  if (value === null || value === undefined) return null;
+  if (!isPlainObject(value)) throw new ValidationError("brief must be an object");
+  const category = (name) => {
+    const source = value[name];
+    if (!isPlainObject(source) || typeof source.value !== "string" || source.value.length < 1 || source.value.length > 100) throw new ValidationError(`brief.${name} is invalid`);
+    if (source.value === "custom") {
+      if (typeof source.customLabel !== "string" || source.customLabel.length < 1 || source.customLabel.length > 100) throw new ValidationError(`brief.${name}.customLabel is invalid`);
+      return { value: source.value, customLabel: source.customLabel };
+    }
+    if (source.customLabel !== undefined) throw new ValidationError(`brief.${name}.customLabel is invalid`);
+    return { value: source.value };
+  };
+  const result = { industry: category("industry"), creativePurpose: category("creativePurpose") };
+  for (const [input, output, max] of [["targetAudience", "targetAudience", 1000], ["primaryMessage", "primaryMessage", 1000]]) {
+    if (typeof value[input] !== "string" || value[input].length < 1 || value[input].length > max) throw new ValidationError(`brief.${input} is invalid`);
+    result[output] = value[input];
+  }
+  return result;
+}
+
+function memoryGenerationEffect(task, result) {
+  if (!isPlainObject(result)) throw new ValidationError("generation result must be an object");
+  if (task.operation === "description_suggestion") {
+    const suggestion = result.suggestion ?? result;
+    if (!isPlainObject(suggestion) || typeof suggestion.base_description !== "string" || suggestion.base_description.length > 2000 || typeof suggestion.suggested_description !== "string" || suggestion.suggested_description.length < 1 || suggestion.suggested_description.length > 2000) throw new ValidationError("description suggestion is invalid");
+    return { kind: "description_suggestion", suggestion: { base_description: suggestion.base_description, suggested_description: suggestion.suggested_description } };
+  }
+  if (task.operation === "candidate_generation") {
+    const candidate = result.candidate;
+    if (!isPlainObject(candidate) || typeof candidate.name !== "string" || typeof candidate.summary !== "string" || typeof candidate.duration !== "string" || typeof candidate.mood !== "string" || !isPlainObject(result.receipt)) throw new ValidationError("candidate result is invalid");
+    return { kind: "candidate_asset", _candidate: candidate };
+  }
+  const storyboard = result.storyboard ?? result;
+  if (task.operation !== "storyboard_generation" || !isPlainObject(storyboard) || !Array.isArray(storyboard.scenes) || storyboard.scenes.length !== 4 || !Array.isArray(storyboard.directions) || storyboard.directions.length !== 3) throw new ValidationError("storyboard result requires four scenes and three directions");
+  return { kind: "storyboard", storyboard: clone(storyboard) };
+}
+
+function memoryGenerationManifest(effect) {
+  if (effect.kind === "description_suggestion") return { description_suggestion: effect.suggestion };
+  if (effect.kind === "candidate_asset") return { projection: { scenes: [], candidates: [{ id: effect.candidate_asset_id, name: "candidate", summary: "", duration: "", mood: "" }] } };
+  return { projection: { scenes: effect.storyboard.scenes.map((scene, index) => ({ id: `scene-${index + 1}`, purpose: scene.purpose, duration: `${scene.duration_seconds}s`, visual: scene.visual, narration: scene.narration })), candidates: effect.storyboard.directions.map((direction, index) => ({ id: `direction-${index + 1}`, name: direction.label, summary: direction.summary, duration: "", mood: direction.mood })) } };
 }
 
 function optionalBoundedId(value, field) {

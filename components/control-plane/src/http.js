@@ -369,6 +369,41 @@ async function dispatch(context) {
     }
   }
 
+  const projectPath = matchPath(url.pathname, "/v1/workspaces/:workspaceId/projects/:projectId");
+  if (projectPath && method === "PUT") {
+    const workspaceId = validateId(projectPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    const expectedVersion = ifMatchHeader(request);
+    if (expectedVersion === null) throw invalid("If-Match is required");
+    const idempotencyKey = idempotencyHeader(request);
+    const body = await readJson(request, context.bodyLimitBytes);
+    validateObject(body, ["description", "brief"], ["description", "brief"]);
+    const project = await context.controlPlane.updateProject(actor, { workspaceId, projectId: validateId(projectPath.projectId, "projectId"), expectedVersion, idempotencyKey,
+      description: validateString(body.description, "description", { min: 0, max: 2000 }), brief: briefRequest(body.brief) });
+    return sendJson(response, 200, projectDto(project));
+  }
+
+  for (const [suffix, operation] of [["description-suggestions", "description_suggestion"], ["storyboard-generations", "storyboard_generation"], ["candidate-generations", "candidate_generation"]]) {
+    const generationPath = matchPath(url.pathname, `/v1/workspaces/:workspaceId/projects/:projectId/${suffix}`);
+    if (!generationPath || method !== "POST") continue;
+    const workspaceId = validateId(generationPath.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
+    const body = await readJson(request, context.bodyLimitBytes);
+    const allowed = operation === "candidate_generation" ? ["revision_id", "revision_version", "fencing_token", "provider", "storyboard_task_id", "direction_index"] : ["revision_id", "revision_version", "fencing_token", "provider"];
+    validateObject(body, allowed, allowed);
+    const task = await context.controlPlane.createGenerationTask(actor, { workspaceId, projectId: validateId(generationPath.projectId, "projectId"), operation,
+      revisionId: validateId(body.revision_id, "revision_id"), revisionVersion: validateInteger(body.revision_version, "revision_version", { min: 1 }), fencingToken: validateInteger(body.fencing_token, "fencing_token", { min: 1 }),
+      provider: providerRequest(body.provider), storyboardTaskId: body.storyboard_task_id === undefined ? null : validateId(body.storyboard_task_id, "storyboard_task_id"), directionIndex: body.direction_index === undefined ? null : validateInteger(body.direction_index, "direction_index", { min: 0, max: 2 }), idempotencyKey: idempotencyHeader(request) });
+    return sendJson(response, 202, taskDto(task));
+  }
+
+  const capabilities = matchPath(url.pathname, "/v1/workspaces/:workspaceId/generation-capabilities");
+  if (capabilities && method === "GET") {
+    const workspaceId = validateId(capabilities.workspaceId, "workspaceId");
+    await authorizeWorkspace(principal, workspaceId, READ_ROLES, context.controlPlane);
+    return sendJson(response, 200, { items: await context.controlPlane.listGenerationCapabilities(actor, workspaceId) });
+  }
+
   const assets = matchPath(url.pathname, "/v1/workspaces/:workspaceId/assets");
   if (assets && method === "GET") {
     const workspaceId = validateId(assets.workspaceId, "workspaceId");
@@ -886,6 +921,8 @@ function projectDto(value) {
     workspace_id: value.workspaceId,
     name: value.name,
     description: value.description,
+    brief: value.brief ? briefDto(value.brief) : undefined,
+    current_revision: value.currentRevision ? { revision_id: value.currentRevision.revisionId, revision_version: value.currentRevision.revisionVersion, fencing_token: value.currentRevision.fencingToken } : undefined,
     version: value.version,
     created_at: value.createdAt
   });
@@ -944,6 +981,9 @@ function taskDto(value) {
     workspace_id: value.workspaceId,
     project_id: value.projectId,
     revision_id: value.revisionId,
+    revision_version: value.revisionVersion,
+    fencing_token: value.fencingToken,
+    operation: value.operation,
     parent_task_id: value.parentTaskId,
     type: value.type,
     state: value.status,
@@ -958,9 +998,33 @@ function taskDto(value) {
     preview_asset_id: value.previewAssetId,
     created_at: value.createdAt,
     updated_at: value.updatedAt,
+    effect: value.effect === undefined || value.effect === null ? undefined : projectPublicData(value.effect),
     result: value.result === undefined ? undefined : projectPublicData(value.result),
     error: value.error === undefined ? undefined : sanitizeErrorContract(value.error)
   });
+}
+
+function providerRequest(value) {
+  validateObject(value, ["provider", "model"], ["provider", "model"]);
+  return { provider: validateString(value.provider, "provider.provider", { max: 64 }), model: validateString(value.model, "provider.model", { max: 128 }) };
+}
+
+function briefRequest(value) {
+  validateObject(value, ["industry", "creative_purpose", "target_audience", "primary_message"], ["industry", "creative_purpose", "target_audience", "primary_message"]);
+  const category = (source, field) => {
+    validateObject(source, ["value", "custom_label"], ["value"]);
+    const value = validateString(source.value, `${field}.value`, { max: 100 });
+    const customLabel = validateOptionalString(source.custom_label, `${field}.custom_label`, { max: 100 });
+    if ((value === "custom") !== (customLabel !== undefined)) throw invalid(`${field}.custom_label is invalid`);
+    return customLabel === undefined ? { value } : { value, customLabel };
+  };
+  return { industry: category(value.industry, "brief.industry"), creativePurpose: category(value.creative_purpose, "brief.creative_purpose"),
+    targetAudience: validateString(value.target_audience, "brief.target_audience", { max: 1000 }), primaryMessage: validateString(value.primary_message, "brief.primary_message", { max: 1000 }) };
+}
+
+function briefDto(value) {
+  const category = (source) => compact({ value: source.value, custom_label: source.customLabel });
+  return { industry: category(value.industry), creative_purpose: category(value.creativePurpose), target_audience: value.targetAudience, primary_message: value.primaryMessage };
 }
 
 function internalTaskLeaseDto(value) {
