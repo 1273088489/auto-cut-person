@@ -1,3 +1,6 @@
+# syntax=docker/dockerfile:1.7
+FROM scratch AS renderer_toolchain_archive
+
 FROM node:22.17.0-bookworm-slim@sha256:b04ce4ae4e95b522112c2e5c52f781471a5cbc3b594527bcddedee9bc48c03a0 AS toolchain
 
 RUN apt-get update \
@@ -7,7 +10,13 @@ WORKDIR /opt/renderer
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY . .
-RUN npm run toolchain:install \
+ARG RENDERER_TOOLCHAIN_TIMEOUT_MS=600000
+RUN --mount=type=bind,from=renderer_toolchain_archive,target=/run/toolchain,readonly \
+    if [ -f /run/toolchain/ffmpeg-n8.1.2-22-g94138f6973-linux64-gpl-8.1.tar.xz ]; then \
+      export RENDERER_TOOLCHAIN_ARCHIVE=/run/toolchain/ffmpeg-n8.1.2-22-g94138f6973-linux64-gpl-8.1.tar.xz; \
+    fi; \
+    export RENDERER_TOOLCHAIN_TIMEOUT_MS; \
+    npm run toolchain:install \
     && npm run verify:toolchain \
     && npm run verify:supply-chain \
     && npm cache clean --force

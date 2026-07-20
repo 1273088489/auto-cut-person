@@ -100,10 +100,14 @@ def main() -> None:
         client_context.check_hostname = False
         client_context.verify_mode = ssl.CERT_NONE
         with client_context.wrap_socket(client, server_hostname=MOCK_HOST) as tls:
+            tls.settimeout(5)
             tls.sendall(f"GET /healthz HTTP/1.1\r\nHost: {MOCK_HOST}\r\nConnection: close\r\n\r\n".encode("ascii"))
             result = bytearray()
             while True:
-                chunk = tls.recv(4096)
+                try:
+                    chunk = tls.recv(4096)
+                except TimeoutError:
+                    break
                 if not chunk:
                     break
                 result.extend(chunk)

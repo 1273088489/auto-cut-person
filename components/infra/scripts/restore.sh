@@ -45,6 +45,12 @@ fi
 
 manifest_project=$(sed -n 's/^compose_project=//p' "$source_dir/manifest.txt")
 manifest_bucket=$(sed -n 's/^object_bucket=//p' "$source_dir/manifest.txt")
+manifest_format=$(sed -n 's/^format_version=//p' "$source_dir/manifest.txt")
+manifest_quiesced=$(sed -n 's/^writers_quiesced=//p' "$source_dir/manifest.txt")
+if [ "$manifest_format" != "2" ] || [ "$manifest_quiesced" != "true" ]; then
+  printf 'Backup manifest lacks clean recovery and quiesce evidence.\n' >&2
+  exit 1
+fi
 if [ "$manifest_project" != "$COMPOSE_PROJECT_NAME" ]; then
   printf 'Backup project does not match the local restore target.\n' >&2
   exit 1
@@ -58,20 +64,14 @@ compose() {
   docker compose --env-file "$env_file" -f "$compose_file" "$@"
 }
 
-active_writers=$(compose --profile application ps --status running --status restarting --services control-plane media-worker)
-if [ -n "$active_writers" ]; then
-  printf 'Refusing restore while application writers are running.\n' >&2
-  exit 1
-fi
-if [ -f "$source_dir/new-api-postgres.dump" ]; then
-  gateway_writers=$(compose --profile gateway ps --status running --status restarting --services new-api gateway-adapter)
-  if [ -n "$gateway_writers" ]; then
-    printf 'Refusing gateway database restore while gateway writers are running.\n' >&2
-    exit 1
-  fi
-fi
+ENV_FILE="$env_file" "$component_dir/scripts/quiesce.sh"
 
 compose up -d --wait postgres minio minio-init
+compose exec -T postgres psql \
+  --username "${AUTOCUT_DB_USER:-autocut}" \
+  --dbname "${AUTOCUT_DB_NAME:-autocut}" \
+  --set ON_ERROR_STOP=1 \
+  --command 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;' >/dev/null
 compose exec -T postgres pg_restore \
   --username "${AUTOCUT_DB_USER:-autocut}" \
   --dbname "${AUTOCUT_DB_NAME:-autocut}" \
@@ -89,6 +89,20 @@ docker run --rm \
     chown redis:redis /data/dump.rdb
     chmod 600 /data/dump.rdb
   '
+docker run --rm \
+  --volume "$redis_volume:/data" \
+  --entrypoint /bin/sh \
+  "$redis_image" -ec '
+    if command -v su-exec >/dev/null 2>&1; then
+      su-exec redis redis-server --dir /data --dbfilename dump.rdb --appendonly no --daemonize yes
+    else
+      gosu redis redis-server --dir /data --dbfilename dump.rdb --appendonly no --daemonize yes
+    fi
+    until redis-cli ping >/dev/null 2>&1; do sleep 1; done
+    redis-cli CONFIG SET appendonly yes >/dev/null
+    until [ "$(redis-cli --raw INFO persistence | sed -n "s/^aof_rewrite_in_progress://p" | tr -d "\r")" = 0 ]; do sleep 1; done
+    redis-cli shutdown nosave
+  '
 compose up -d --wait redis
 
 compose run --rm --no-deps \
@@ -104,10 +118,26 @@ compose run --rm --no-deps \
 
 if [ -f "$source_dir/new-api-postgres.dump" ]; then
   compose --profile gateway up -d --wait new-api-postgres
+  compose --profile gateway exec -T new-api-postgres psql \
+    --username "${NEW_API_DB_USER:-newapi}" \
+    --dbname "${NEW_API_DB_NAME:-newapi}" \
+    --set ON_ERROR_STOP=1 \
+    --command 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;' >/dev/null
   compose --profile gateway exec -T new-api-postgres pg_restore \
     --username "${NEW_API_DB_USER:-newapi}" \
     --dbname "${NEW_API_DB_NAME:-newapi}" \
     --clean --if-exists --no-owner --no-privileges --exit-on-error < "$source_dir/new-api-postgres.dump"
 fi
+
+compose exec -T postgres psql --username "${AUTOCUT_DB_USER:-autocut}" \
+  --dbname "${AUTOCUT_DB_NAME:-autocut}" --tuples-only --no-align --command 'SELECT 1;' | grep -q '^1$'
+compose exec -T redis sh -ec \
+  'REDISCLI_AUTH=$(cat /run/secrets/redis_password); export REDISCLI_AUTH; redis-cli ping' | grep -q '^PONG$'
+compose run --rm --no-deps --entrypoint /bin/sh minio-init -ec '
+  user=$(cat /run/secrets/minio_root_user)
+  password=$(cat /run/secrets/minio_root_password)
+  mc alias set local http://minio:9000 "$user" "$password" >/dev/null
+  mc stat "local/${OBJECT_BUCKET:-autocut}" >/dev/null
+'
 
 printf 'Restore completed from: %s\n' "$source_dir"

@@ -33,4 +33,8 @@ export SQL_DSN="postgresql://${NEW_API_DB_USER:-newapi}:${db_password}@new-api-d
 export SESSION_SECRET="$session_secret"
 unset db_password session_secret
 
+if [ "$(id -u)" -eq 0 ]; then
+  exec setpriv --reuid=65532 --regid=65532 --clear-groups /one-api "$@"
+fi
+
 exec /one-api "$@"

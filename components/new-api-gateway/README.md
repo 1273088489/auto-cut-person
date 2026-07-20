@@ -30,8 +30,9 @@ API is present only on `gateway-db` and `gateway-upstream`; the adapter alone
 bridges `gateway-upstream` to `gateway-access`. All three are `internal: true`,
 so the NXT-007 default has no public Provider route and a later Worker cannot
 bypass the adapter to reach raw New API. Controlled egress belongs to NXT-008.
-New API runs as UID/GID 65532 with a read-only root filesystem, all capabilities
-dropped, a bounded `/tmp`, and logs directed to `/tmp/new-api-logs`.
+New API runs as the configured local non-root UID/GID so it can read Compose's
+owner-restricted file secrets, with a read-only root filesystem, all
+capabilities dropped, a bounded `/tmp`, and logs directed to `/tmp/new-api-logs`.
 
 The New API release does not support `AGNES_API_BASE_URL`, `AGNES_API_KEY`,
 `POST /v1/videos`, or `/agnesapi`. LLM and Image use reviewed New API type-1

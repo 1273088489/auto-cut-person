@@ -82,6 +82,7 @@ services:
       GATEWAY_PORT: 8080
       GATEWAY_STATE_DB: /var/lib/auto-cut-gateway/runtime.sqlite3
       GATEWAY_UPSTREAM_TIMEOUT_SECONDS: ${GATEWAY_UPSTREAM_TIMEOUT_SECONDS:-15}
+      AUTOCUT_COPY_SECRET_FILE_VARS: WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE
       WORKER_GATEWAY_TOKEN_FILE: /run/secrets/worker_gateway_token
       NEW_API_GATEWAY_TOKEN_FILE: /run/secrets/new_api_gateway_token
       AGNES_VIDEO_API_KEY_FILE: /run/secrets/agnes_video_api_key
@@ -95,6 +96,7 @@ services:
       - gateway-adapter-state:/var/lib/auto-cut-gateway
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=65532,gid=65532
+      - /run/auto-cut-secrets:size=64k,mode=0700,uid=0,gid=0
     read_only: true
     ports:
       - "127.0.0.1:${GATEWAY_ADAPTER_PORT:-3080}:8080"
@@ -103,6 +105,11 @@ services:
       - gateway-access
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - SETGID
+      - SETUID
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=2).read()"]
       interval: 10s
