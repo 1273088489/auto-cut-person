@@ -34,7 +34,7 @@ export CONTROL_PLANE_PORT=$((base_port + 7))
 export MEDIA_WORKER_PORT=$((base_port + 8))
 export WEB_PORT=$((base_port + 9))
 ./scripts/bootstrap.sh
-compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$ENV_FILE" -f compose.yaml --profile gateway --profile application --profile synthetic)
+compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$ENV_FILE" -f compose.yaml -f compose.manual.yaml --profile gateway --profile application --profile synthetic)
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --build --wait
 "${compose[@]}" ps
@@ -44,6 +44,11 @@ compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$ENV_
 `minio`、`object-gateway`、`new-api`、`gateway-adapter`、`control-plane`、
 `media-worker`、`renderer`、`synthetic-provider` 和 `web` 均为 `healthy`；
 `minio-init` 是一次性任务，正常状态是 `Exited (0)`。
+
+`compose.manual.yaml` 只用于本地浏览器验证。Docker 29 不会为仅连接
+`internal: true` 网络的容器激活宿主端口，因此该 override 只把 Web 和对象网关
+加入额外的 host-access bridge；数据库、Control Plane、Worker、Renderer、New API
+和 synthetic Provider 仍只在内部网络中。不要把该 override 用于部署环境。
 
 检查 Web 和对象网关：
 

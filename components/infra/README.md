@@ -89,6 +89,12 @@ docker compose --env-file .env \
   --profile gateway --profile application up -d --wait
 ```
 
+For a local host browser on Docker versions that suppress published ports for
+containers attached only to an internal network, add `-f compose.manual.yaml`.
+This local-only override attaches Web and the TLS object gateway to a separate
+host-access bridge so their loopback bindings work; all data stores and worker
+services remain internal. Do not use this override in deployment environments.
+
 The Compose build graph makes Renderer a prerequisite for Media Worker, so a
 clean daemon builds the pinned Renderer toolchain before copying FFmpeg into the
 Worker image. `RENDERER_TOOLCHAIN_DIR` may point at an already verified local

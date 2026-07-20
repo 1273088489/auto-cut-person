@@ -8,6 +8,10 @@ def fail(message):
     raise SystemExit(f"Compose policy check failed: {message}")
 
 
+manual_mode = sys.argv[1:] == ["--manual"]
+if sys.argv[1:] not in ([], ["--manual"]):
+    fail("usage: check-compose.py [--manual]")
+
 document = json.load(sys.stdin)
 services = document.get("services", {})
 networks = document.get("networks", {})
@@ -26,6 +30,19 @@ for name in ("app-internal", "gateway-internal", "gateway-upstream", "gateway-ac
         fail(f"{name} must remain internal")
 if networks.get("egress-uplink", {}).get("internal"):
     fail("egress-uplink must provide the proxy's only uplink")
+
+manual_members = sorted(
+    name for name, service in services.items()
+    if "manual-host-access" in service.get("networks", {})
+)
+if manual_mode:
+    if networks.get("manual-host-access", {}).get("internal"):
+        fail("manual-host-access must permit local loopback publishing")
+    if manual_members != ["object-gateway", "web"]:
+        fail(f"unexpected manual-host-access members: {manual_members}")
+else:
+    if "manual-host-access" in networks or manual_members:
+        fail("manual-host-access is allowed only in the manual override")
 
 uplink_members = sorted(
     name for name, service in services.items()

@@ -1,0 +1,15 @@
+# Local browser access only. Application dependencies remain on app-internal.
+services:
+  object-gateway:
+    networks:
+      - app-internal
+      - manual-host-access
+  web:
+    networks:
+      - app-internal
+      - manual-host-access
+
+networks:
+  manual-host-access:
+    name: ${COMPOSE_PROJECT_NAME}-manual-host-access
+    driver: bridge
