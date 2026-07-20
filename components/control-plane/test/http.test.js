@@ -67,6 +67,72 @@ test("health, readiness, and trusted principal authentication follow the public 
   assert.equal(service.readiness().status, "not_ready");
 });
 
+test("generation lease endpoints bind the trusted worker service identity and workspace", async (t) => {
+  const { baseUrl, controlPlane, workspace, secondary } = await fixture(t);
+  const calls = [];
+  controlPlane.claimTask = async (input) => {
+    calls.push(["claim", input]);
+    return {
+      id: "task-generation", workspaceId: workspace.id, projectId: null, revisionId: "revision-1",
+      type: "generation", input: { prompt: "synthetic" }, timeoutSeconds: 120,
+      createdAt: "2026-07-20T00:00:00.000Z", status: "in_progress",
+      leaseOwner: "worker-service", leaseToken: "7", leaseExpiresAt: "2026-07-20T00:01:00.000Z"
+    };
+  };
+  controlPlane.renewTaskLease = async (input) => {
+    calls.push(["renew", input]);
+    return { leaseToken: input.leaseToken, leaseExpiresAt: "2026-07-20T00:02:00.000Z" };
+  };
+  controlPlane.completeTaskLease = async (input) => {
+    calls.push(["complete", input]);
+    return { id: input.taskId, workspaceId: input.workspaceId, type: "generation", status: input.state };
+  };
+
+  const claim = await jsonRequest(baseUrl, "/internal/v1/task-leases/claim", {
+    method: "POST", token: "worker-token", body: { capability: "generation", lease_seconds: 30 }
+  });
+  assert.equal(claim.status, 200);
+  assert.equal(claim.body.type, "generation");
+  assert.deepEqual(calls[0], ["claim", {
+    workerId: "worker-service", taskType: "generation", workerScope: true, leaseSeconds: 30
+  }]);
+
+  const renewed = await jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/task-generation/renew`, {
+    method: "POST", token: "worker-token", body: { lease_token: "7", lease_seconds: 45 }
+  });
+  assert.equal(renewed.status, 200);
+  assert.equal(calls[1][1].workerId, "worker-service");
+
+  const completed = await jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/task-generation/complete`, {
+    method: "POST", token: "worker-token", body: { lease_token: "7", state: "succeeded", result: { asset_id: "asset-synthetic" } }
+  });
+  assert.equal(completed.status, 200);
+  assert.equal(calls[2][1].workerId, "worker-service");
+
+  for (const denied of [
+    jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/claim`, { method: "POST", token: "owner-token", body: { capability: "generation" } }),
+    jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/claim`, { method: "POST", token: "service-admin-token", body: { capability: "generation" } }),
+    jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/claim`, { method: "POST", token: "worker-token", body: { capability: "render" } }),
+    jsonRequest(baseUrl, `/internal/v1/workspaces/${secondary.id}/task-leases/claim`, { method: "POST", token: "worker-token", body: { capability: "generation" } })
+  ]) {
+    const response = await denied;
+    assert.equal([403, 404].includes(response.status), true);
+  }
+});
+
+test("an elevated user can idempotently register a workspace worker service", async (t) => {
+  const { baseUrl, controlPlane, workspace } = await fixture(t);
+  const path = `/internal/v1/workspaces/${workspace.id}/workers/new-worker-service`;
+  const registered = await jsonRequest(baseUrl, path, { method: "PUT", token: "owner-token" });
+  assert.deepEqual(registered, {
+    status: 200,
+    body: { workspace_id: workspace.id, subject_id: "new-worker-service", role: "worker" }
+  });
+  assert.equal(controlPlane.getWorkspaceRole("new-worker-service", workspace.id), "worker");
+  assert.equal((await jsonRequest(baseUrl, path, { method: "PUT", token: "viewer-token" })).status, 403);
+  assert.equal((await jsonRequest(baseUrl, path, { method: "PUT", token: "service-admin-token" })).status, 403);
+});
+
 test("request validation rejects untrusted identity sources and divergent idempotency", async (t) => {
   const { baseUrl } = await fixture(t);
   const create = await jsonRequest(baseUrl, "/v1/workspaces", {

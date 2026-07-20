@@ -27,6 +27,14 @@ query parameters, and `X-Actor-Id`, `X-User-Id`, or `X-Subject-Id` headers are
 never identity sources. Missing workspace membership, cross-workspace
 references, and unknown resources return the same public 404 response.
 
+The internal generation lease API binds `workerId` exclusively to an
+authenticated `service` principal. Global claim queries are constrained in SQL
+to `type = generation` and to workspaces where that subject currently has the
+`worker` role; renew and complete recheck that membership and the existing
+lease owner/token/deadline fence. Owner/admin users may idempotently register a
+worker subject through the internal workspace worker endpoint. A token claim
+alone is not workspace authorization.
+
 `src/server.js` is the standalone entry point. With no auth configuration it
 securely rejects every Bearer token while keeping health endpoints available.
 For local synthetic testing only, `CONTROL_PLANE_AUTH_FILE` may point to a
@@ -94,9 +102,9 @@ export, idempotency pointer, usage, and audit facts. Business writes, their
 audit entry, and the idempotency pointer commit in one transaction. Internal
 workers claim tasks with a monotonically increasing `lease_token`; renew and
 terminal updates require the current owner/token before both lease expiry and
-task deadline. Worker identity is an internal trusted-call input at this stage;
-binding it to an authenticated service principal belongs to the Worker service
-integration.
+task deadline. Generation claims additionally enforce the current workspace
+worker membership inside the candidate query, so the service cannot receive
+render/export work or cross a revoked tenant boundary.
 
 Repository list methods use stable keyset ordering and indexed unique
 tie-breakers. The public v1 contract does not yet publish `cursor` or `limit`

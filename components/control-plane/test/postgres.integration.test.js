@@ -230,6 +230,49 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
       type: "render",
       idempotencyKey: "render-key-0001"
     });
+    const generation = await first.createTask(owner, {
+      workspaceId: workspace.id,
+      projectId: primaryProject.id,
+      revisionId: revision.id,
+      type: "generation",
+      idempotencyKey: "generation-filter-key-0001",
+      input: {
+        providerRequest: {
+          provider: "agnes",
+          model: "agnes-video-v2",
+          kind: "video",
+          prompt: "Synthetic generation",
+          duration_seconds: 5,
+          aspect_ratio: "9:16",
+          inputs: [{ asset_id: "asset-source", kind: "image", signed_url: "https://example.invalid/?token=hidden" }],
+          options: { token: "must-not-persist" },
+          api_key: "must-not-persist"
+        }
+      }
+    });
+    await first.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: "generation-worker", role: "worker" });
+    const generationLease = await first.claimTask({
+      workerId: "generation-worker", leaseSeconds: 60, taskType: "generation", workerScope: true
+    });
+    assert.equal(generationLease.id, generation.id);
+    assert.equal(generationLease.type, "generation");
+    assert.deepEqual(generationLease.input, {
+      providerRequest: {
+        provider: "agnes",
+        model: "agnes-video-v2",
+        kind: "video",
+        prompt: "Synthetic generation",
+        duration_seconds: 5,
+        aspect_ratio: "9:16",
+        inputs: [{ asset_id: "asset-source", kind: "image" }],
+        options: {}
+      }
+    });
+    await first.completeTaskLease({
+      workspaceId: workspace.id, taskId: generation.id, workerId: "generation-worker",
+      leaseToken: generationLease.leaseToken, state: "failed",
+      error: { code: "SYNTHETIC_FAILURE", message: "Synthetic filtered lease", retryable: false }
+    });
     const lease1 = await first.claimTask({ workspaceId: workspace.id, workerId: "worker-a", leaseSeconds: 60 });
     assert.equal(lease1.id, render.id);
     await first.pool.query("UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1", [render.id]);
