@@ -53,8 +53,8 @@ compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$ENV_
 检查 Web 和对象网关：
 
 ```bash
-curl -fsS "http://127.0.0.1:${WEB_PORT}/readyz"
-curl -kfsS "https://127.0.0.1:${OBJECT_GATEWAY_PORT}/healthz"
+curl --noproxy '*' -fsS "http://127.0.0.1:${WEB_PORT}/readyz"
+curl --noproxy '*' -kfsS "https://127.0.0.1:${OBJECT_GATEWAY_PORT}/healthz"
 ```
 
 浏览器打开命令 `echo "http://127.0.0.1:${WEB_PORT}"` 输出的地址。对象网关使用
@@ -100,6 +100,8 @@ ffprobe -v error -show_entries format=format_name:stream=index,codec_type,codec_
 常见现象：
 
 - `web` 为 `not_ready`：先确认 `control-plane` 和 `renderer` healthy，再刷新页面。
+- curl 返回代理生成的 503 或 TLS 错误：保留 `--noproxy '*'`，确认请求直连
+  `127.0.0.1`，再判断容器状态。
 - 上传失败或浏览器 TLS 错误：先访问对象网关的 `/healthz` 接受本地证书例外。
 - 生成任务长时间不动：确认 `gateway-adapter`、`new-api`、`synthetic-provider`
   均 healthy；真实 Provider 不应被配置进本地环境。
