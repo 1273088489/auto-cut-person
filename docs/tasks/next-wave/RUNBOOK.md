@@ -20,6 +20,25 @@ git merge main --ff-only
 
 若不是 fast-forward、工作树不干净或依赖提交缺失，停止并汇报；不得 reset、checkout 丢弃修改或强行解决。
 
+### 创建 NXT-014 至 NXT-021 工作树
+
+这些工作树在 NXT-013 合并前不存在。用户明确认可 NXT-013 后，先在任务分支提交并以 `--no-ff` 合并到干净的 `main`；确认主仓库回归通过后，才从最新 `main` 创建下表工作树。每条命令只执行一次，目标目录或分支已存在时先检查，不覆盖。
+
+```bash
+cd /home/angel/projects/auto-cut2.0
+git status --short --branch
+git worktree add -b nxt/014-provider-contracts /home/angel/projects/auto-cut2.0-next-worktrees/provider-contracts main
+git worktree add -b nxt/015-project-generation /home/angel/projects/auto-cut2.0-next-worktrees/project-generation main
+git worktree add -b nxt/016-deepseek-gateway /home/angel/projects/auto-cut2.0-next-worktrees/deepseek-gateway main
+git worktree add -b nxt/017-multi-provider-worker /home/angel/projects/auto-cut2.0-next-worktrees/multi-provider-worker main
+git worktree add -b nxt/018-creative-workflow-web /home/angel/projects/auto-cut2.0-next-worktrees/creative-workflow-web main
+git worktree add -b nxt/019-candidate-render /home/angel/projects/auto-cut2.0-next-worktrees/candidate-render main
+git worktree add -b nxt/020-real-provider-runtime /home/angel/projects/auto-cut2.0-next-worktrees/real-provider-runtime main
+git worktree add -b nxt/021-provider-release-gate /home/angel/projects/auto-cut2.0-next-worktrees/provider-release-gate main
+```
+
+只准备即将开始的任务也可以；后续工作树必须从包含其全部依赖 merge commit 的最新 `main` 创建或 fast-forward。
+
 ## 2. 智能体调用
 
 任务书列出的主责和辅助智能体均为强制角色，定义目录：
@@ -80,3 +99,39 @@ git -C /home/angel/projects/auto-cut2.0 log --oneline --decorate -5
 - 任务要求之外的重大依赖、框架、服务边界或广泛重构；
 - 工作树、分支、依赖 Gate 或 Git 状态不符合任务书；
 - required 测试被跳过、合同漂移被当作成功，或交接证据不完整。
+
+## 7. NXT-014 至 NXT-021 映射与 Gate
+
+| ID | 工作树 | 分支 | 开始条件 |
+|---|---|---|---|
+| NXT-014 | `provider-contracts` | `nxt/014-provider-contracts` | NXT-013 已合并 |
+| NXT-015 | `project-generation` | `nxt/015-project-generation` | NXT-014 已合并 |
+| NXT-016 | `deepseek-gateway` | `nxt/016-deepseek-gateway` | NXT-014 已合并 |
+| NXT-017 | `multi-provider-worker` | `nxt/017-multi-provider-worker` | NXT-015、016 已合并 |
+| NXT-018 | `creative-workflow-web` | `nxt/018-creative-workflow-web` | NXT-017 已合并 |
+| NXT-019 | `candidate-render` | `nxt/019-candidate-render` | NXT-018 已合并 |
+| NXT-020 | `real-provider-runtime` | `nxt/020-real-provider-runtime` | NXT-016、017、019 已合并 |
+| NXT-021 | `provider-release-gate` | `nxt/021-provider-release-gate` | NXT-018、019、020 已合并 |
+
+NXT-015 与 NXT-016 可在不同工作树并行。其余按依赖顺序执行。任何任务需要修改 `components/contracts/**` 时停止实现，先由 NXT-014 owner 发布合同增量并合并。
+
+## 8. 真实 Provider 操作
+
+- NXT-014 至 NXT-020 默认只使用 fixture、mock 和 synthetic profile，不读取真实密钥、不发送付费请求。
+- 用户自行将 DeepSeek Key 写入 `components/infra/.runtime/secrets/deepseek_api_key`，Agnes Key 写入 `components/infra/.runtime/secrets/agnes_video_api_key`；内容均为一行原文、权限 `0600`，不得加 `Bearer ` 或变量名。
+- 只有 NXT-021 在 synthetic 全链路通过后可以启动一次显式 real smoke。运行前先检查 secret 文件存在和权限，只检查元数据，不输出内容。
+- 一次 smoke run 最多两次 DeepSeek completion 和一个 Agnes create。轮询不计为新的生成；90 分钟仍未完成时记录可续查状态，不自动重建付费任务。
+- 真实 smoke artifact 只保存脱敏 request ID、规范化状态、计数、耗时、usage 和私有媒体校验摘要；禁止保存 Authorization、原始 Provider payload、临时结果 URL 或用户素材。
+
+## 9. 新对话启动消息
+
+完成 NXT-013 提交合并并创建 NXT-014 工作树后，在新对话发送：
+
+```text
+请严格执行 docs/tasks/next-wave/NXT-014-provider-contracts.md。
+先核对 pwd、分支、git status 和 main 中的 NXT-013 merge commit；完整阅读
+docs/tasks/next-wave/PROVIDER-WAVE-HANDOFF.md、docs/next-wave-architecture.md、
+docs/tasks/next-wave/RUNBOOK.md 与 docs/next-wave-agent-matrix.md。
+按任务书调用指定智能体并完成验证，把执行记录追加到任务书；先交给我审阅，
+未经明确认可不要提交、合并、使用真实密钥或调用真实 Provider。
+```

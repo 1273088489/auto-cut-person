@@ -164,6 +164,9 @@ services:
       OBJECT_GATEWAY_UPSTREAM: http://minio:9000
       OBJECT_GATEWAY_CERT_FILE: /run/secrets/object_gateway_cert
       OBJECT_GATEWAY_KEY_FILE: /run/secrets/object_gateway_key
+      # Comma-separated list of origins the browser may PUT signed upload URLs from.
+      # The Web container's public base URL must be listed here; leave empty to block all CORS.
+      OBJECT_GATEWAY_CORS_ORIGINS: ${OBJECT_GATEWAY_CORS_ORIGINS:-}
     secrets:
       - object_gateway_cert
       - object_gateway_key

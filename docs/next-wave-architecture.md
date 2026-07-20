@@ -1,7 +1,7 @@
 # 下一轮项目架构书
 
-状态：`Prepared for review`
-规划基线：`main@5c06986`
+状态：`Extended for provider integration review`
+规划基线：`main@8383979`，另含待审阅 NXT-013 工作树修改
 依据：`docs/audits/2026-07-18-full-project-audit.md`
 
 ## 1. 目标与非目标
@@ -155,6 +155,27 @@ NXT-001..NXT-012 --> NXT-013 true E2E/release gate
 - 实现阶段不直接修改 `main`。任务报告追加到本任务书的“执行记录与交接”。
 - 用户审阅前不提交、不合并；获得明确认可后再提交任务分支、同步最新 `main`、重跑验证并由主仓库合并。
 - 合并后执行该任务的最窄回归和 `git diff --check`；失败时保留分支，不进入下一 Gate。
+
+## 10. NXT-014 至 NXT-021 真实生成扩展
+
+NXT-013 证明的是合成上传、对象往返和本地发布门禁，不代表真实模型链路已连接。真实链路继续沿用既有服务边界，不新增浏览器直连 Provider，也不让 Renderer 持有模型凭证。
+
+```text
+Project brief -> DeepSeek description suggestion (human apply)
+              -> DeepSeek storyboard + three directions
+              -> human selects one direction
+              -> Agnes text/image-to-video task (polling)
+              -> validated private candidate asset + receipt
+              -> Renderer -> preview -> approval -> export
+```
+
+- `contracts` 发布 provider-neutral 项目 brief、结构化文本结果和候选媒体关联；Provider 名称使用可扩展 identifier，不以单值 enum 锁死 Agnes。
+- Control Plane 拥有项目资料、描述建议任务、分镜 revision 和候选/渲染关联。模型建议不自动覆盖用户文本，模型结果不绕过 revision 与审批真相。
+- New API Gateway 持有 DeepSeek/Agnes credential 和上游 mapping；DeepSeek 使用 `https://api.deepseek.com/chat/completions` 与 `deepseek-v4-flash`。
+- Media Worker 通过 registry 解析 provider/capability。同步 DeepSeek completion 仍包装为可恢复内部任务；Agnes Video 使用官方 `agnes-video-v2.0`、`num_frames/frame_rate`、`image` 和 `metadata.url`，只启用 polling。
+- 首版 DeepSeek 是文本输入：项目 brief 与资产名称/类型可进入 prompt，原始图片或视频内容不发送给 DeepSeek。图像理解是后续独立能力。
+- 用户选定一个方向后才生成一个收费候选视频。Provider `completed` 仍须经过下载、媒体校验、私有写入与 receipt 后才能成为产品成功。
+- 真实密钥只存在于独立 real-provider runtime secret，synthetic profile 不得挂载。真实 smoke 是显式 opt-in 发布门禁，不是普通测试默认行为。
 
 ## 10. 完成定义
 

@@ -1,0 +1,31 @@
+# Release-gate-only deterministic address allocation. Values are selected and
+# reserved by the root verification script before Compose starts.
+networks:
+  app-internal:
+    ipam:
+      config:
+        - subnet: ${GATE_APP_INTERNAL_SUBNET:?GATE_APP_INTERNAL_SUBNET is required}
+  gateway-internal:
+    ipam:
+      config:
+        - subnet: ${GATE_GATEWAY_INTERNAL_SUBNET:?GATE_GATEWAY_INTERNAL_SUBNET is required}
+  gateway-upstream:
+    ipam:
+      config:
+        - subnet: ${GATE_GATEWAY_UPSTREAM_SUBNET:?GATE_GATEWAY_UPSTREAM_SUBNET is required}
+  gateway-access:
+    ipam:
+      config:
+        - subnet: ${GATE_GATEWAY_ACCESS_SUBNET:?GATE_GATEWAY_ACCESS_SUBNET is required}
+  egress-control:
+    ipam:
+      config:
+        - subnet: ${GATE_EGRESS_CONTROL_SUBNET:?GATE_EGRESS_CONTROL_SUBNET is required}
+  egress-uplink:
+    ipam:
+      config:
+        - subnet: ${GATE_EGRESS_UPLINK_SUBNET:?GATE_EGRESS_UPLINK_SUBNET is required}
+  manual-host-access:
+    ipam:
+      config:
+        - subnet: ${GATE_MANUAL_HOST_ACCESS_SUBNET:?GATE_MANUAL_HOST_ACCESS_SUBNET is required}

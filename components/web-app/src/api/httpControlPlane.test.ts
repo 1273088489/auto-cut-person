@@ -25,6 +25,30 @@ function workspaceFetch(extra: (url: string, init: RequestInit) => Response | un
 }
 
 describe("createHttpControlPlane", () => {
+  it("accepts a same-origin root-relative base URL", async () => {
+    const calls: string[] = [];
+    const api = createHttpControlPlane({
+      baseUrl: "/api/",
+      workspaceId: "workspace-1",
+      getAccessToken: () => "synthetic-token",
+      fetchImpl: workspaceFetch((url) => { calls.push(url); return undefined; })
+    });
+    await api.loadWorkspace();
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((url) => url.startsWith("/api/v1/workspaces/workspace-1/"))).toBe(true);
+  });
+
+  it.each([
+    "api",
+    "//other-host.invalid/api",
+    "ftp://control-plane.invalid",
+    "https://user:password@control-plane.invalid",
+    "https://control-plane.invalid/api?mode=test",
+    "/api#fragment"
+  ])("rejects an unsafe or ambiguous base URL: %s", (baseUrl) => {
+    expect(() => createHttpControlPlane({ baseUrl, workspaceId: "workspace-1", getAccessToken: () => "synthetic-token" })).toThrow(TypeError);
+  });
+
   it("loads the published project projection and maps task state", async () => {
     const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl: workspaceFetch() });
     const data = await api.loadWorkspace();

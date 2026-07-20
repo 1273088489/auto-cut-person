@@ -778,6 +778,25 @@ export function App({ api }: AppProps) {
     }
   }
 
+  async function uploadAssets(files: File[]) {
+    await mutate(async () => {
+      try {
+        await api.uploadAssets(files);
+      } catch (uploadError) {
+        try { setData(await api.refreshWorkspace()); } catch { /* Preserve the upload failure. */ }
+        throw uploadError;
+      }
+      setData(await api.refreshWorkspace());
+    });
+  }
+
+  async function createExport() {
+    await mutate(async () => {
+      await api.createExport();
+      setData(await api.refreshWorkspace());
+    });
+  }
+
   function openMenu() {
     setMenuOpen(true);
     requestAnimationFrame(() => sidebarRef.current?.querySelector<HTMLButtonElement>("nav button")?.focus());
@@ -818,12 +837,12 @@ export function App({ api }: AppProps) {
         </header>
         <main id="main-content" className="content" tabIndex={-1} ref={mainRef} aria-label="当前工作步骤">
           {activeView === "project" && <ProjectView data={data} onNavigate={navigate} />}
-          {activeView === "assets" && <AssetsView assets={data.assets} onUpload={(files) => mutate(async () => { const assets = await api.uploadAssets(files); setData((current) => ({ ...current, assets: [...current.assets, ...assets] })); })} />}
+          {activeView === "assets" && <AssetsView assets={data.assets} onUpload={uploadAssets} />}
           {activeView === "storyboard" && <StoryboardView scenes={data.scenes} onSave={(scenes) => mutate(async () => { await api.saveStoryboard(scenes); setData(await api.refreshWorkspace()); })} onGenerate={api.startGeneration ? () => mutate(async () => { const render = await api.startGeneration!(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); }) : undefined} />}
           {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData(await api.refreshWorkspace()); })} onNavigate={navigate} />}
           {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={(id) => mutate(async () => { const render = await api.startRender(id); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onRetry={() => mutate(async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onNavigate={navigate} />}
           {activeView === "preview" && <PreviewView render={data.render} preview={data.preview} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} onReview={(decision) => mutate(async () => { const approval = await api.recordApproval(decision); setData((current) => ({ ...current, approval })); })} onNavigate={navigate} />}
-          {activeView === "exports" && <ExportsView exports={data.exports} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} canExport={syncState === "synced" && data.render?.state === "succeeded" && Boolean(data.preview) && data.approval?.state === "approved"} onCreate={() => mutate(async () => { const record = await api.createExport(); setData((current) => ({ ...current, exports: [record, ...current.exports], hasActiveTasks: true })); })} onDownload={(id) => mutate(() => api.downloadExport(id))} />}
+          {activeView === "exports" && <ExportsView exports={data.exports} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} canExport={syncState === "synced" && data.render?.state === "succeeded" && Boolean(data.preview) && data.approval?.state === "approved"} onCreate={createExport} onDownload={(id) => mutate(() => api.downloadExport(id))} />}
         </main>
       </div>
     </div>

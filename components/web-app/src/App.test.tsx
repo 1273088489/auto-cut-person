@@ -74,6 +74,92 @@ describe("merchant workflow", () => {
     expect(screen.getByText("导出失败")).toBeInTheDocument();
   });
 
+  it("refreshes the server projection after a successful upload", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const uploadAssets = vi.fn(base.uploadAssets);
+    const refreshWorkspace = vi.fn(() => base.refreshWorkspace());
+    const api = { ...base, uploadAssets, refreshWorkspace };
+
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "素材" }));
+    await user.upload(screen.getByLabelText("选择图片或视频素材"), new File(["video"], "fresh-upload.mp4", { type: "video/mp4" }));
+
+    expect(await screen.findByText("fresh-upload.mp4")).toBeInTheDocument();
+    expect(screen.getByText("已添加 1 个素材")).toBeInTheDocument();
+    expect(uploadAssets).toHaveBeenCalledTimes(1);
+    expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes an aborted upload while retaining the original upload error", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    const uploadAssets = vi.fn().mockRejectedValue(new Error("原始上传错误"));
+    const refreshWorkspace = vi.fn().mockResolvedValue({
+      ...initial,
+      assets: [...initial.assets, { id: "asset-failed", name: "failed-upload.mp4", kind: "video" as const, sizeLabel: "0.1 MB", status: "failed" as const }]
+    });
+    const api = { ...base, loadWorkspace: vi.fn().mockResolvedValue(initial), uploadAssets, refreshWorkspace };
+
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "素材" }));
+    await user.upload(screen.getByLabelText("选择图片或视频素材"), new File(["video"], "failed-upload.mp4", { type: "video/mp4" }));
+
+    expect(await screen.findByText("原始上传错误")).toBeInTheDocument();
+    expect(screen.getByText("failed-upload.mp4")).toBeInTheDocument();
+    expect(screen.getByText("上传失败")).toBeInTheDocument();
+    expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mask an upload error when the post-abort refresh also fails", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const uploadAssets = vi.fn().mockRejectedValue(new Error("原始上传错误"));
+    const refreshWorkspace = vi.fn().mockRejectedValue(new Error("刷新失败"));
+    const api = { ...base, uploadAssets, refreshWorkspace };
+
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "素材" }));
+    await user.upload(screen.getByLabelText("选择图片或视频素材"), new File(["video"], "failed-upload.mp4", { type: "video/mp4" }));
+
+    expect(await screen.findByText("原始上传错误")).toBeInTheDocument();
+    expect(screen.queryByText("刷新失败")).not.toBeInTheDocument();
+    expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the refreshed server export state after creation", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    const preview = {
+      previewUrl: "https://objects.invalid/preview.mp4",
+      expiresAt: "2026-07-19T21:00:00.000Z",
+      contentType: "video/mp4",
+      dimensions: { width: 1080, height: 1920 },
+      durationMs: 18_000,
+      captions: []
+    };
+    const created = { id: "export-created", name: "optimistic-name.mp4", profile: "竖版", state: "queued" as const, createdAt: "2026-07-20T00:00:00.000Z" };
+    const serverRecord = { ...created, name: "server-synchronized.mp4", state: "succeeded" as const };
+    const createExport = vi.fn().mockResolvedValue(created);
+    const refreshWorkspace = vi.fn().mockResolvedValue({ ...initial, preview, exports: [serverRecord, ...initial.exports] });
+    const api = { ...base, loadWorkspace: vi.fn().mockResolvedValue({ ...initial, preview }), createExport, refreshWorkspace };
+
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "导出记录" }));
+    await user.click(screen.getByRole("button", { name: "创建导出" }));
+
+    expect(await screen.findByText("server-synchronized.mp4")).toBeInTheDocument();
+    expect(screen.queryByText("optimistic-name.mp4")).not.toBeInTheDocument();
+    expect(createExport).toHaveBeenCalledTimes(1);
+    expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+  });
+
   it("shows server approval state and does not treat local checks as approval", async () => {
     const user = userEvent.setup();
     const base = createMockControlPlane({ delay: 1 });
