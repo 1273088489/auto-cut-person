@@ -289,3 +289,15 @@
   `OBJECT_GATEWAY_CORS_ORIGINS`，manual policy 按预期失败；随后使用全新临时目录和
   bootstrap 生成的 env 重跑通过，临时文件已清理。未运行第三次完整根门禁，沿用上节
   两次连续完整门禁证据；未调用真实 Provider、未读取真实密钥。
+
+### 2026-07-20 最终提交与主合并
+
+- 用户已明确审阅通过。NXT-013 白屏、上传对象链路、发布门禁和后续任务规划提交为
+  `06548af`（`fix: close NXT-013 browser upload gate`），随后以 `--no-ff` 合并到
+  `main`，主合并提交为 `ead066f`（`merge: close NXT-013 browser upload gate`）。
+- 主仓库合并后回归：Control Plane check 与 25/25 tests 通过；Web lint、29/29 tests
+  和 production build 通过；Infra CORS 3/3、出口策略 7/7、基础/manual Compose
+  policy 与 static verify 通过。验证使用全新 `/tmp` 合成 env，结束后已清理。
+- 主仓库与任务工作树在回写本记录前均无其他修改；未推送、未发布、未调用真实
+  Provider、未读取真实密钥，也未删除手工测试 volume。下一入口是
+  `PROVIDER-WAVE-HANDOFF.md` 与 `NXT-014-provider-contracts.md`。
