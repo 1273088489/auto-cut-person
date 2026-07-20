@@ -10,7 +10,7 @@ import { assertSafeEvidence, failureScenario, report, scenario } from "./evidenc
 const root = path.resolve(import.meta.dirname, "../../..");
 const contracts = path.join(root, "components/contracts");
 const schemaNames = ["generation", "error", "event", "provider", "task-state", "control-plane"];
-const fixtureNames = ["llm-request", "llm-response", "image-request", "image-response", "video-request", "video-response", "error-response", "provider-capabilities", "job-state-changed-event", "approval-rejected"];
+const fixtureNames = ["llm-request", "llm-response", "image-request", "image-response", "video-request", "video-response", "error-response", "provider-capabilities", "provider-capabilities-deepseek", "job-state-changed-event", "approval-rejected"];
 
 async function readJson(file) { return JSON.parse(await readFile(file, "utf8")); }
 const sorted = (values) => [...values].sort();
@@ -49,6 +49,7 @@ test("v1 fixtures validate against their normalized schemas and contain only syn
     "video-response": ajv.compile({ $ref: `${generation.$id}#/$defs/GenerationJob` }),
     "error-response": ajv.compile({ $ref: `${error.$id}#/$defs/ErrorResponse` }),
     "provider-capabilities": ajv.compile({ $ref: `${provider.$id}#/$defs/ProviderCapabilityDeclaration` }),
+    "provider-capabilities-deepseek": ajv.compile({ $ref: `${provider.$id}#/$defs/ProviderCapabilityDeclaration` }),
     "job-state-changed-event": ajv.compile({ $ref: `${event.$id}#/$defs/EventEnvelope` }),
     "approval-rejected": approvalValidator
   };
@@ -89,6 +90,11 @@ test("OpenAPI stays normalized, resolves local refs, and exposes no provider cre
     "/v1/workspaces/{workspaceId}/assets/{assetId}",
     "/v1/workspaces/{workspaceId}/assets/{assetId}/upload/complete",
     "/v1/workspaces/{workspaceId}/assets/{assetId}/upload/abort",
+    "/v1/workspaces/{workspaceId}/projects/{projectId}",
+    "/v1/workspaces/{workspaceId}/projects/{projectId}/description-suggestions",
+    "/v1/workspaces/{workspaceId}/projects/{projectId}/storyboard-generations",
+    "/v1/workspaces/{workspaceId}/projects/{projectId}/candidate-generations",
+    "/v1/workspaces/{workspaceId}/generation-capabilities",
     "/v1/workspaces/{workspaceId}/tasks/{taskId}",
     "/v1/workspaces/{workspaceId}/tasks/{taskId}/retry",
     "/v1/workspaces/{workspaceId}/approvals",
@@ -98,7 +104,7 @@ test("OpenAPI stays normalized, resolves local refs, and exposes no provider cre
     "/v1/workspaces/{workspaceId}/exports/{exportId}/status"
   ]) assert.ok(documents[1].paths[route], context(`workflow path ${route}`, "missing"));
   const controlSchemas = await readJson(path.join(contracts, "schemas/v1/control-plane.schema.json"));
-  for (const schemaName of ["UploadIntent", "MediaPreview", "CaptionTrack", "TaskProgress", "TaskStage", "WorkflowProjection"]) {
+  for (const schemaName of ["UploadIntent", "MediaPreview", "CaptionTrack", "TaskProgress", "TaskStage", "WorkflowProjection", "ProjectBrief", "ProjectWithCurrentRevision", "DescriptionSuggestion", "StoryboardSuggestion", "TaskSuccessEffect", "GenerationTask"]) {
     assert.ok(controlSchemas.$defs[schemaName], context(`control-plane schema ${schemaName}`, "missing"));
   }
 });
@@ -155,8 +161,13 @@ test("Control Plane OpenAPI fixes authentication, authorization, hiding, and ide
     getWorkspace: ["owner", "admin", "member", "viewer"],
     listProjects: ["owner", "admin", "member", "viewer"],
     createProject: ["owner", "admin", "member"],
+    updateProject: ["owner", "admin", "member"],
     listRevisions: ["owner", "admin", "member", "viewer"],
     createRevision: ["owner", "admin", "member"],
+    createDescriptionSuggestion: ["owner", "admin", "member"],
+    createStoryboardGeneration: ["owner", "admin", "member"],
+    createCandidateGeneration: ["owner", "admin", "member"],
+    listGenerationCapabilities: ["owner", "admin", "member", "viewer"],
     listAssets: ["owner", "admin", "member", "viewer"],
     createAsset: ["owner", "admin", "member"],
     getAsset: ["owner", "admin", "member", "viewer"],
@@ -204,7 +215,7 @@ test("Control Plane OpenAPI fixes authentication, authorization, hiding, and ide
   assert.match(document["x-contract-rules"].principal_source, /trusted authentication verifier validates the Bearer token and injects immutable subject and claims before the handler/);
   assert.deepEqual(document["x-contract-rules"].forbidden_principal_sources, ["request_body", "query", "x-actor-id", "x-user-id", "x-subject-id"]);
 
-  const idempotentOperations = ["createWorkspace", "createProject", "createRevision", "createAsset", "createTask", "recordApproval", "createExport", "completeAssetUpload", "abortAssetUpload", "retryTask"];
+  const idempotentOperations = ["createWorkspace", "createProject", "updateProject", "createRevision", "createAsset", "createTask", "createDescriptionSuggestion", "createStoryboardGeneration", "createCandidateGeneration", "recordApproval", "createExport", "completeAssetUpload", "abortAssetUpload", "retryTask"];
   for (const operationId of idempotentOperations) {
     const operation = byId[operationId];
     assert.ok(operation.parameters?.some((parameter) => parameter.$ref === "#/components/parameters/IdempotencyKey"), `${operationId} must require Idempotency-Key`);
@@ -239,6 +250,46 @@ test("event fixture rejects provider payload leakage", async () => {
   assertSafeEvidence(event, context);
   assert.throws(() => assertSafeEvidence(leaked, context), /sensitive field/, JSON.stringify({ ...context, actual: "result_url accepted" }));
   report(scenario("components/contracts", "job-state-changed-event.json", "provider payload rejected", "result_url field rejected", "passed"));
+});
+
+test("NXT-014 project brief, structured output, fencing, and provider boundaries are closed", async () => {
+  const ajv = new Ajv2020({ strict: false, allErrors: true });
+  addFormats(ajv);
+  for (const name of schemaNames) ajv.addSchema(await readJson(path.join(contracts, "schemas/v1", `${name}.schema.json`)));
+  const control = "https://contracts.auto-cut.invalid/schemas/v1/control-plane.schema.json";
+  const brief = ajv.compile({ $ref: `${control}#/$defs/ProjectBrief` });
+  const storyboard = ajv.compile({ $ref: `${control}#/$defs/StoryboardSuggestion` });
+  const task = ajv.compile({ $ref: `${control}#/$defs/Task` });
+  const generationTask = ajv.compile({ $ref: `${control}#/$defs/GenerationTask` });
+  const validBrief = { industry: { value: "retail" }, creative_purpose: { value: "custom", custom_label: "launch" }, target_audience: "local buyers", primary_message: "Fresh today" };
+  assert.equal(brief(validBrief), true);
+  assert.equal(brief({ ...validBrief, industry: { value: "custom" } }), false, "custom category requires a label");
+  assert.equal(brief({ ...validBrief, industry: { value: "retail", custom_label: "no" } }), false, "known category rejects a custom label");
+  const scene = { purpose: "hook", duration_seconds: 4, visual: "counter", narration: "Fresh today" };
+  const direction = { label: "warm", summary: "Morning warmth", mood: "friendly" };
+  const validStoryboard = { scenes: Array.from({ length: 4 }, () => scene), directions: Array.from({ length: 3 }, () => direction) };
+  assert.equal(storyboard(validStoryboard), true);
+  assert.equal(storyboard({ ...validStoryboard, scenes: validStoryboard.scenes.slice(0, 3) }), false, "storyboard needs exactly four scenes");
+  assert.equal(storyboard({ ...validStoryboard, directions: [...validStoryboard.directions, direction] }), false, "storyboard needs exactly three directions");
+  assert.equal(storyboard({ ...validStoryboard, scenes: [{ ...scene, id: "provider-id" }, ...validStoryboard.scenes.slice(1)] }), false, "model output cannot set internal IDs");
+  const baseTask = { id: "task-1", workspace_id: "ws-1", revision_id: "rev-1", revision_version: 2, fencing_token: 2, type: "generation", operation: "candidate_generation", state: "succeeded", attempt: 1, created_at: "2026-07-21T00:00:00Z", updated_at: "2026-07-21T00:00:00Z", effect: { kind: "candidate_asset", candidate_asset_id: "asset-1", receipt_id: "receipt-1", revision_id: "rev-1", revision_version: 2, fencing_token: 2, storyboard_task_id: "task-storyboard-1", direction_index: 1 } };
+  assert.equal(task(baseTask), true);
+  assert.equal(generationTask(baseTask), true);
+  assert.equal(generationTask({ ...baseTask, revision_version: undefined }), false, "generation response requires revision version and fence");
+  assert.equal(task({ ...baseTask, state: "failed" }), false, "effect only publishes with success");
+  assert.equal(task({ ...baseTask, operation: "description_suggestion" }), false, "operation and effect must agree");
+  assert.equal(task({ ...baseTask, effect: { ...baseTask.effect, result_url: "https://provider.invalid/result" } }), false, "effect rejects provider URLs");
+  assert.equal(task({ ...baseTask, effect: { ...baseTask.effect, raw_provider_response: {} } }), false, "effect rejects provider payloads");
+  assert.equal(task({ ...baseTask, effect: { ...baseTask.effect, authorization: "synthetic" } }), false, "effect rejects credentials");
+  const provider = await readJson(path.join(contracts, "schemas/v1/provider.schema.json"));
+  const capability = ajv.compile({ $ref: `${provider.$id}#/$defs/ProviderCapabilityDeclaration` });
+  assert.equal(capability({ provider: "future-provider", declaration_version: "1.0", contract_version: "v1", published_at: "2026-07-21T00:00:00Z", capabilities: [{ kind: "llm", models: ["future-v1"], operations: ["submit"] }] }), true, "identifier is extensible");
+  assert.equal(capability({ provider: "bad_provider", declaration_version: "1.0", contract_version: "v1", published_at: "2026-07-21T00:00:00Z", capabilities: [{ kind: "llm", models: ["future-v1"], operations: ["submit"] }] }), false, "identifier syntax is controlled");
+  const openapi = parseYaml(await readFile(path.join(contracts, "openapi/v1/control-plane.openapi.yaml"), "utf8"));
+  for (const route of ["/v1/workspaces/{workspaceId}/projects/{projectId}/description-suggestions", "/v1/workspaces/{workspaceId}/projects/{projectId}/storyboard-generations", "/v1/workspaces/{workspaceId}/projects/{projectId}/candidate-generations"]) {
+    assert.deepEqual(resolveResponse(openapi, openapi.paths[route].post.responses["422"])["x-error-codes"], ["UNSUPPORTED_CAPABILITY"], `${route} rejects undeclared provider capability`);
+  }
+  report(scenario("components/contracts", "NXT-014", "closed brief, model output, task effect, and extensible provider contracts", "negative cases rejected", "passed"));
 });
 
 test("task-state migration has explicit upgrade and guarded rollback evidence", async () => {

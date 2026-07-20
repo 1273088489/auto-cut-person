@@ -109,6 +109,23 @@ upstream model credentials.
 
 ## Provider contracts
 
+### NXT-014 creative workflow contract
+
+The Control Plane owns the editable project description and additive brief. A
+fenced project update is the only way to apply a human-approved description or
+storyboard change; model suggestions never overwrite a project or create a
+revision. Generation tasks carry revision version and fencing token. Their
+success effect is a closed normalized union, and a stale fence cannot publish
+an effect or terminal success.
+
+Candidate success commits exactly once with private asset persistence, receipt,
+revision projection update, and task success effect in one transaction.
+Workspace-scoped idempotency replay returns the original task/effect. Provider
+identifiers and capabilities are registry-driven: DeepSeek is text-only,
+non-streaming structured JSON with local validation; Agnes Video is polling-only.
+Provider raw payloads, URLs, credentials, and external job references never
+enter public Control Plane projections.
+
 The internal provider interface normalizes these operations:
 
 ```text

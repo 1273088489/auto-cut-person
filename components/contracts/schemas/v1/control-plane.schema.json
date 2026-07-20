@@ -21,11 +21,11 @@
     },
     "Project": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "name", "version", "created_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "name": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": { "type": "string", "maxLength": 2000 }, "version": { "$ref": "#/$defs/Version" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "name": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": { "type": "string", "maxLength": 2000, "description": "User-editable source description; model suggestions never replace it automatically." }, "brief": { "$ref": "#/$defs/ProjectBrief" }, "current_revision": { "$ref": "#/$defs/RevisionFence" }, "version": { "$ref": "#/$defs/Version" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
     },
     "Revision": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "project_id", "version", "manifest", "created_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "version": { "$ref": "#/$defs/Version" }, "manifest": { "type": "object", "additionalProperties": true }, "projection": { "$ref": "#/$defs/WorkflowProjection" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "manifest": { "type": "object", "additionalProperties": true }, "projection": { "$ref": "#/$defs/WorkflowProjection" }, "created_at": { "$ref": "#/$defs/Timestamp" } }
     },
     "UploadIntent": {
       "type": "object", "additionalProperties": false, "required": ["upload_id", "upload_url", "method", "headers", "expires_at"],
@@ -51,10 +51,86 @@
       "type": "object", "additionalProperties": false, "required": ["stage_id", "percent"],
       "properties": { "stage_id": { "$ref": "#/$defs/Id" }, "percent": { "type": "integer", "minimum": 0, "maximum": 100 }, "message": { "type": "string", "maxLength": 1000 } }
     },
+    "ProjectBrief": {
+      "type": "object", "additionalProperties": false, "required": ["industry", "creative_purpose", "target_audience", "primary_message"],
+      "properties": {
+        "industry": { "$ref": "#/$defs/BriefCategory" },
+        "creative_purpose": { "$ref": "#/$defs/BriefCategory" },
+        "target_audience": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "primary_message": { "type": "string", "minLength": 1, "maxLength": 1000 }
+      }
+    },
+    "ProjectUpdateRequest": {
+      "type": "object", "additionalProperties": false, "required": ["description", "brief"],
+      "properties": { "description": { "type": "string", "maxLength": 2000 }, "brief": { "$ref": "#/$defs/ProjectBrief" } }
+    },
+    "RevisionFence": { "type": "object", "additionalProperties": false, "required": ["revision_id", "revision_version", "fencing_token"], "properties": { "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" } } },
+    "ProjectWithCurrentRevision": { "allOf": [{ "$ref": "#/$defs/Project" }, { "type": "object", "required": ["current_revision"] }] },
+    "BriefCategory": {
+      "type": "object", "additionalProperties": false, "required": ["value"],
+      "properties": {
+        "value": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "custom_label": { "type": "string", "minLength": 1, "maxLength": 100 }
+      },
+      "allOf": [{ "if": { "properties": { "value": { "const": "custom" } }, "required": ["value"] }, "then": { "required": ["custom_label"] }, "else": { "not": { "required": ["custom_label"] } } }]
+    },
+    "DescriptionSuggestion": {
+      "type": "object", "additionalProperties": false, "required": ["base_description", "suggested_description"],
+      "properties": { "base_description": { "type": "string", "maxLength": 2000 }, "suggested_description": { "type": "string", "minLength": 1, "maxLength": 2000 } }
+    },
+    "ProviderSelection": {
+      "type": "object", "additionalProperties": false, "required": ["provider", "model"],
+      "properties": { "provider": { "$ref": "./generation.schema.json#/$defs/Provider" }, "model": { "type": "string", "minLength": 1, "maxLength": 128 } }
+    },
+    "DescriptionSuggestionRequest": {
+      "type": "object", "additionalProperties": false, "required": ["revision_id", "revision_version", "fencing_token", "provider"],
+      "properties": { "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "provider": { "$ref": "#/$defs/ProviderSelection" } }
+    },
+    "ModelStoryboardScene": {
+      "type": "object", "additionalProperties": false, "required": ["purpose", "duration_seconds", "visual", "narration"],
+      "properties": { "purpose": { "type": "string", "minLength": 1, "maxLength": 100 }, "duration_seconds": { "type": "integer", "minimum": 1, "maximum": 60 }, "visual": { "type": "string", "minLength": 1, "maxLength": 2000 }, "narration": { "type": "string", "maxLength": 2000 } }
+    },
+    "CreativeDirection": {
+      "type": "object", "additionalProperties": false, "required": ["label", "summary", "mood"],
+      "properties": { "label": { "type": "string", "minLength": 1, "maxLength": 100 }, "summary": { "type": "string", "minLength": 1, "maxLength": 1000 }, "mood": { "type": "string", "minLength": 1, "maxLength": 100 } }
+    },
+    "StoryboardSuggestion": {
+      "type": "object", "additionalProperties": false, "required": ["scenes", "directions"],
+      "properties": { "scenes": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "$ref": "#/$defs/ModelStoryboardScene" } }, "directions": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "$ref": "#/$defs/CreativeDirection" } } }
+    },
+    "StoryboardGenerationRequest": {
+      "type": "object", "additionalProperties": false, "required": ["revision_id", "revision_version", "fencing_token", "provider"],
+      "properties": { "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "provider": { "$ref": "#/$defs/ProviderSelection" } }
+    },
+    "CandidateGenerationRequest": {
+      "type": "object", "additionalProperties": false, "required": ["revision_id", "revision_version", "fencing_token", "storyboard_task_id", "direction_index", "provider"],
+      "properties": { "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "storyboard_task_id": { "$ref": "#/$defs/Id" }, "direction_index": { "type": "integer", "minimum": 0, "maximum": 2 }, "provider": { "$ref": "#/$defs/ProviderSelection" } }
+    },
+    "TaskSuccessEffect": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["kind", "suggestion"], "properties": { "kind": { "const": "description_suggestion" }, "suggestion": { "$ref": "#/$defs/DescriptionSuggestion" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "storyboard"], "properties": { "kind": { "const": "storyboard" }, "storyboard": { "$ref": "#/$defs/StoryboardSuggestion" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind", "candidate_asset_id", "receipt_id", "revision_id", "revision_version", "fencing_token", "storyboard_task_id", "direction_index"], "properties": { "kind": { "const": "candidate_asset" }, "candidate_asset_id": { "$ref": "#/$defs/Id" }, "receipt_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "storyboard_task_id": { "$ref": "#/$defs/Id" }, "direction_index": { "type": "integer", "minimum": 0, "maximum": 2 } } }
+      ]
+    },
     "Task": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "type", "state", "revision_id", "attempt", "created_at", "updated_at"],
-      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "parent_task_id": { "$ref": "#/$defs/Id" }, "type": { "type": "string", "enum": ["generation", "render", "export"] }, "state": { "$ref": "./task-state.schema.json" }, "attempt": { "type": "integer", "minimum": 1 }, "progress": { "$ref": "#/$defs/TaskProgress" }, "stages": { "type": "array", "items": { "$ref": "#/$defs/TaskStage" } }, "media_asset_id": { "$ref": "#/$defs/Id" }, "preview_asset_id": { "$ref": "#/$defs/Id" }, "created_at": { "$ref": "#/$defs/Timestamp" }, "updated_at": { "$ref": "#/$defs/Timestamp" }, "result": { "type": "object", "additionalProperties": true }, "error": { "$ref": "./error.schema.json#/$defs/Error" } }
+      "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "project_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "operation": { "type": "string", "enum": ["description_suggestion", "storyboard_generation", "candidate_generation"] }, "parent_task_id": { "$ref": "#/$defs/Id" }, "type": { "type": "string", "enum": ["generation", "render", "export"] }, "state": { "$ref": "./task-state.schema.json" }, "attempt": { "type": "integer", "minimum": 1 }, "progress": { "$ref": "#/$defs/TaskProgress" }, "stages": { "type": "array", "items": { "$ref": "#/$defs/TaskStage" } }, "media_asset_id": { "$ref": "#/$defs/Id" }, "preview_asset_id": { "$ref": "#/$defs/Id" }, "created_at": { "$ref": "#/$defs/Timestamp" }, "updated_at": { "$ref": "#/$defs/Timestamp" }, "effect": { "$ref": "#/$defs/TaskSuccessEffect" }, "error": { "$ref": "./error.schema.json#/$defs/Error" } },
+      "allOf": [
+        { "if": { "required": ["effect"] }, "then": { "properties": { "state": { "const": "succeeded" } }, "required": ["state"] } },
+        { "if": { "required": ["operation"] }, "then": { "required": ["revision_version", "fencing_token"] } },
+        { "if": { "properties": { "state": { "const": "succeeded" } }, "required": ["operation", "state"] }, "then": { "required": ["effect"] } },
+        { "if": { "properties": { "operation": { "const": "description_suggestion" } }, "required": ["operation", "effect"] }, "then": { "properties": { "effect": { "properties": { "kind": { "const": "description_suggestion" } }, "required": ["kind"] } } } },
+        { "if": { "properties": { "operation": { "const": "storyboard_generation" } }, "required": ["operation", "effect"] }, "then": { "properties": { "effect": { "properties": { "kind": { "const": "storyboard" } }, "required": ["kind"] } } } },
+        { "if": { "properties": { "operation": { "const": "candidate_generation" } }, "required": ["operation", "effect"] }, "then": { "properties": { "effect": { "properties": { "kind": { "const": "candidate_asset" } }, "required": ["kind"] } } } }
+      ]
     },
+    "GenerationTask": {
+      "allOf": [{ "$ref": "#/$defs/Task" }, { "type": "object", "required": ["operation", "revision_version", "fencing_token"], "properties": { "type": { "const": "generation" } } }]
+    },
+    "DescriptionSuggestionTask": { "allOf": [{ "$ref": "#/$defs/GenerationTask" }, { "type": "object", "properties": { "operation": { "const": "description_suggestion" } } }] },
+    "StoryboardGenerationTask": { "allOf": [{ "$ref": "#/$defs/GenerationTask" }, { "type": "object", "properties": { "operation": { "const": "storyboard_generation" } } }] },
+    "CandidateGenerationTask": { "allOf": [{ "$ref": "#/$defs/GenerationTask" }, { "type": "object", "properties": { "operation": { "const": "candidate_generation" } } }] },
     "Approval": {
       "type": "object", "additionalProperties": false, "required": ["id", "workspace_id", "revision_id", "render_task_id", "state", "created_at"],
       "properties": { "id": { "$ref": "#/$defs/Id" }, "workspace_id": { "$ref": "#/$defs/Id" }, "revision_id": { "$ref": "#/$defs/Id" }, "render_task_id": { "$ref": "#/$defs/Id" }, "state": { "type": "string", "enum": ["approved", "rejected", "revoked"] }, "decided_by_subject_id": { "$ref": "#/$defs/Id" }, "created_at": { "$ref": "#/$defs/Timestamp" } }

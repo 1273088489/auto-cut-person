@@ -1,0 +1,15 @@
+{
+  "provider": "deepseek",
+  "declaration_version": "1.0",
+  "contract_version": "v1",
+  "published_at": "2026-07-21T00:00:00Z",
+  "capabilities": [
+    {
+      "kind": "llm",
+      "models": ["deepseek-v4-flash"],
+      "operations": ["submit", "status", "result", "estimate_cost"],
+      "features": ["text_only", "structured_json", "non_streaming"],
+      "limits": { "max_output_tokens": 32768, "text_only": true, "streaming": false }
+    }
+  ]
+}

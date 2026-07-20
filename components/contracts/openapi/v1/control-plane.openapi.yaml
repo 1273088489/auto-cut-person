@@ -136,6 +136,100 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/RevisionConflict' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /v1/workspaces/{workspaceId}/projects/{projectId}:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }]
+    patch:
+      operationId: updateProject
+      tags: [project]
+      summary: Update editable project description and brief with optimistic version fencing
+      security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
+      x-fencing: Project version must equal If-Match; a successful update increments the project version and creates a revision.
+      parameters: [{ $ref: '#/components/parameters/IfMatchRequired' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/ProjectUpdateRequest' } } } }
+      responses:
+        '200': { description: Project updated with a new current revision, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/ProjectWithCurrentRevision' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/RevisionConflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /v1/workspaces/{workspaceId}/projects/{projectId}/description-suggestions:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }]
+    post:
+      operationId: createDescriptionSuggestion
+      tags: [generation]
+      summary: Queue a text-only description suggestion; it never applies the suggestion
+      security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
+      x-provider-input: DeepSeek receives text brief fields and asset names/types only; no media bytes, URLs, credentials, or provider payloads.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/DescriptionSuggestionRequest' } } } }
+      responses:
+        '202': { description: Suggestion task queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/DescriptionSuggestionTask' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/TaskCreateConflict' }
+        '422': { $ref: '#/components/responses/UnsupportedCapability' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /v1/workspaces/{workspaceId}/projects/{projectId}/storyboard-generations:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }]
+    post:
+      operationId: createStoryboardGeneration
+      tags: [generation]
+      summary: Queue one closed four-scene storyboard and three direction suggestions
+      security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
+      x-provider-input: Text-only brief and asset names/types; output is locally schema-validated before publish.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/StoryboardGenerationRequest' } } } }
+      responses:
+        '202': { description: Storyboard task queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/StoryboardGenerationTask' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/TaskCreateConflict' }
+        '422': { $ref: '#/components/responses/UnsupportedCapability' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /v1/workspaces/{workspaceId}/projects/{projectId}/candidate-generations:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/ProjectId' }]
+    post:
+      operationId: createCandidateGeneration
+      tags: [generation]
+      summary: Queue one candidate only for the selected direction
+      security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member]
+      x-fencing: The revision version and fencing token must still be current when the candidate asset, receipt, and effect commit atomically.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/CandidateGenerationRequest' } } } }
+      responses:
+        '202': { description: Candidate task queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/CandidateGenerationTask' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/TaskCreateConflict' }
+        '422': { $ref: '#/components/responses/UnsupportedCapability' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /v1/workspaces/{workspaceId}/generation-capabilities:
+    parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
+    get:
+      operationId: listGenerationCapabilities
+      tags: [generation]
+      summary: List provider-neutral generation capabilities available to this workspace
+      security: [{ bearerAuth: [] }]
+      x-authorized-roles: [owner, admin, member, viewer]
+      responses:
+        '200': { description: Available normalized capabilities, content: { application/json: { schema: { $ref: '../../schemas/v1/provider.schema.json#/$defs/ProviderCapabilityList' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /v1/workspaces/{workspaceId}/assets:
     parameters: [{ $ref: '#/components/parameters/WorkspaceId' }]
     get:
@@ -410,12 +504,14 @@ components:
     ExportId: { name: exportId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
     IdempotencyKey: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 256 } }
     IfMatch: { name: If-Match, in: header, required: false, description: Expected resource version, schema: { type: string, pattern: '^"[0-9]+"$' } }
+    IfMatchRequired: { name: If-Match, in: header, required: true, description: Expected current project version for an optimistic fenced update, schema: { type: string, pattern: '^"[0-9]+"$' } }
   responses:
     BadRequest: { description: Invalid request, x-error-codes: [INVALID_REQUEST], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     Unauthorized: { description: Missing or invalid authentication, x-error-codes: [AUTHENTICATION_REQUIRED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     Forbidden: { description: Authenticated principal lacks the required subject type or workspace role, x-error-codes: [PERMISSION_DENIED], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     NotFound: { description: Resource is absent or not visible in the workspace, x-error-codes: [RESOURCE_NOT_FOUND], x-public-message: Resource not found, x-details-policy: forbidden, content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     IdempotencyConflict: { description: Idempotency key fingerprint conflict, x-error-codes: [IDEMPOTENCY_CONFLICT], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
+    UnsupportedCapability: { description: Provider/model capability is not declared for the requested operation, x-error-codes: [UNSUPPORTED_CAPABILITY], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     RevisionConflict: { description: Idempotency key fingerprint conflict or revision/version precondition failure, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     AssetUploadConflict: { description: Idempotency key fingerprint conflict or upload lifecycle transition is invalid, x-error-codes: [IDEMPOTENCY_CONFLICT, INVALID_STATE_TRANSITION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }
     ApprovalConflict: { description: Idempotency key fingerprint conflict, stale revision/render association, or duplicate decision, x-error-codes: [IDEMPOTENCY_CONFLICT, STALE_REVISION, INVALID_STATE_TRANSITION], content: { application/json: { schema: { $ref: '../../schemas/v1/error.schema.json#/$defs/ErrorResponse' } } } }

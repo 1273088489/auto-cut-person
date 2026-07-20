@@ -64,6 +64,35 @@ on `401`. Control Plane does not publish login, refresh, or logout endpoints.
 
 ## Compatibility
 
+### Provider creative workflow (NXT-014)
+
+`Project.brief` is additive: industry, creative purpose, target audience, and
+primary message. The two categories use a controlled value or `custom` with a
+required `custom_label`; `Project.description` remains user-editable top-level
+source text. A fenced `PATCH .../projects/{projectId}` applies human-confirmed
+changes and creates the resulting revision.
+
+Description suggestion, storyboard generation, and selected-direction candidate
+generation are separate workspace-idempotent operations. A replay returns the
+original task/effect; a changed fingerprint conflicts. Each carries revision
+version and fencing token, and a stale token cannot publish a terminal effect.
+The project update response exposes `current_revision` (ID/version/fencing) for
+the next generation request. Candidate generation also binds a direction index
+to the cited succeeded storyboard task; capability discovery is workspace-scoped
+and provider-neutral.
+Description and storyboard results are suggestions only, never automatic
+project/revision mutations. Storyboard output is closed, has exactly four scenes
+and three directions, and contains no model-assigned internal IDs.
+
+Candidate success is a single post-validation transaction: private asset,
+receipt, revision projection, closed public effect, and `succeeded` commit
+together. Public effects expose normalized suggestion text and opaque IDs only,
+never provider payloads, external URLs, signed URLs, or credentials. Provider
+identifiers are extensible registry values; undeclared capability lookup returns
+`UNSUPPORTED_CAPABILITY`. DeepSeek is text-only non-streaming structured JSON
+with local validation; Agnes Video is polling-only. Human selection and approval
+remain Control Plane boundaries.
+
 The public contract is versioned under `/v1`. Additive fields must be optional
 and have a documented default. Removing or changing the meaning of a field
 requires a new major API version. Provider-specific payloads stay behind the
