@@ -6,10 +6,16 @@ models, and an FFmpeg-based renderer.
 
 ## Current status
 
-The first component implementation wave is merged. Contracts, in-memory domain
-models, a fixture-driven media worker, a deterministic renderer, a mock Web
-workflow, infrastructure definitions, and local verification are present.
-They are not yet connected into a runnable application stack.
+The local synthetic Compose stack now connects the Control Plane, private
+object storage, Media Worker, Renderer, Web runtime, isolated New API gateway,
+and synthetic Provider. The NXT-013 release gate passed twice in the reviewed
+WSL2/Docker environment, but this is still a local engineering milestone rather
+than production readiness: no real Provider smoke was run, and the complete UI
+media journey is not yet a required Playwright test.
+
+Use the [NXT-013 local manual test guide](docs/tasks/next-wave/NXT-013-manual-test.md)
+to start the stack and exercise the current synthetic workflow without real
+keys or customer media.
 
 Read [docs/architecture.md](docs/architecture.md) for the system design and
 [docs/project-plan.md](docs/project-plan.md) for delivery order and acceptance
