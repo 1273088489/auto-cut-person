@@ -105,10 +105,15 @@ const required = (value, field) => {
  * NXT-004 can replace storage while preserving these operations.
  */
 export class ControlPlane {
-  constructor({ clock = nowIso, idFactory = () => randomUUID(), signObjectUrl = syntheticObjectSigner } = {}) {
+  constructor({ clock = nowIso, idFactory = () => randomUUID(), signObjectUrl = syntheticObjectSigner, objectStore = null } = {}) {
     this.clock = clock;
     this.idFactory = idFactory;
-    this.signObjectUrl = signObjectUrl;
+    this.objectStore = objectStore;
+    this.signObjectUrl = objectStore
+      ? ({ objectKey, purpose, contentType }) => purpose === "upload"
+        ? objectStore.uploadUrl(objectKey, contentType ?? "application/octet-stream")
+        : objectStore.downloadUrl(objectKey)
+      : signObjectUrl;
     this.workspaces = new Map();
     this.memberships = new Map();
     this.projects = new Map();
@@ -315,12 +320,15 @@ export class ControlPlane {
     const project = this.projects.get(required(projectId, "projectId"));
     if (!project || project.workspaceId !== workspaceId) throw new ResourceNotFoundError();
     return this._idempotent(`asset:create:${workspaceId}`, idempotencyKey, { projectId, kind, objectKey, uploadIntent, metadata }, () => {
+      const assetId = `asset_${this.idFactory()}`;
       const asset = {
-        id: `asset_${this.idFactory()}`,
+        id: assetId,
         workspaceId,
         projectId,
         kind: required(kind, "kind"),
-        objectKey: objectKey === null ? null : required(objectKey, "objectKey"),
+        objectKey: uploadIntent && this.objectStore
+          ? this.objectStore.key({ workspaceId, assetId })
+          : (objectKey === null ? null : required(objectKey, "objectKey")),
         uploadIntent: clone(uploadIntent),
         metadata: clone(metadata),
         status: uploadIntent ? "pending_upload" : "ready",
@@ -360,10 +368,24 @@ export class ControlPlane {
     this._workspace(actor, workspace);
     const asset = this.assets.get(required(assetId, "assetId"));
     if (!asset || asset.workspaceId !== workspace) throw new ResourceNotFoundError();
-    return this._idempotent(`asset:complete:${workspace}:${asset.id}`, idempotencyKey, { etag, contentType, byteSize }, () => {
+    const complete = (verified) => this._idempotent(`asset:complete:${workspace}:${asset.id}`, idempotencyKey, { etag, contentType, byteSize }, () => {
       if (!["pending_upload", "uploading"].includes(asset.status)) {
         if (asset.status === "ready") return assetForApi(this, asset);
         throw new ConflictError("asset upload is not active", "INVALID_STATE_TRANSITION");
+      }
+      if (verified) {
+          if (asset.uploadIntent?.byteSize !== undefined && verified.byteSize !== asset.uploadIntent.byteSize) throw new ConflictError("uploaded object size does not match the upload intent", "UPLOAD_VERIFICATION_FAILED");
+          if (asset.uploadIntent?.contentType && verified.contentType !== asset.uploadIntent.contentType) throw new ConflictError("uploaded object type does not match the upload intent", "UPLOAD_VERIFICATION_FAILED");
+          asset.contentType = verified.contentType;
+          asset.byteSize = verified.byteSize;
+          asset.etag = verified.etag;
+          asset.status = "ready";
+          delete asset.uploadId;
+          delete asset.uploadExpiresAt;
+          delete asset.uploadIntent;
+          asset.media = mediaProjection(this, asset);
+          this._record(actor, workspace, "asset.upload_completed", "asset", asset.id);
+        return assetForApi(this, asset);
       }
       if (contentType !== null) asset.contentType = required(contentType, "contentType");
       if (byteSize !== null) {
@@ -379,6 +401,9 @@ export class ControlPlane {
       this._record(actor, workspace, "asset.upload_completed", "asset", asset.id);
       return assetForApi(this, asset);
     });
+    return this.objectStore && asset.objectKey && ["pending_upload", "uploading"].includes(asset.status)
+      ? this.objectStore.head(asset.objectKey).then(complete)
+      : complete(null);
   }
 
   abortAssetUpload(actor, workspaceId, assetId, { idempotencyKey } = {}) {
@@ -458,6 +483,13 @@ export class ControlPlane {
       if (assetId === null) continue;
       const asset = this.assets.get(required(assetId, field));
       if (!asset || asset.workspaceId !== workspaceId || (projectId && asset.projectId !== projectId)) throw new ResourceNotFoundError();
+    }
+    if (type === "render" && (this.objectStore || input.profile !== undefined)) {
+      const sourceAssetId = input?.source_asset_id ?? input?.asset_id;
+      if (typeof sourceAssetId !== "string") throw new ValidationError("render tasks require source_asset_id");
+      const source = this.assets.get(sourceAssetId);
+      if (!source || source.workspaceId !== workspaceId || source.projectId !== projectId || source.status !== "ready") throw new ConflictError("render source asset is not ready", "INVALID_REQUEST");
+      if (input.profile !== "vertical") throw new ValidationError("render profile must be vertical");
     }
     if (type === "render" && revisionId !== null && !this._isCurrentRevision(this.revisions.get(revisionId))) {
       throw new StaleRevisionError();
@@ -677,9 +709,14 @@ export class ControlPlane {
         renderTaskId,
         approvalId,
         profile: required(profile, "profile"),
-        state: "queued",
+        state: this.objectStore && renderTask.previewAssetId && this.assets.get(renderTask.previewAssetId)?.objectKey ? "succeeded" : "queued",
         createdAt: this.clock()
       };
+      if (exportRecord.state === "succeeded") {
+        const output = this.assets.get(renderTask.previewAssetId);
+        exportRecord.downloadUrl = this.objectStore.downloadUrl(output.objectKey);
+        exportRecord.downloadUrlExpiresAt = expiresOneHourAfter(this.clock());
+      }
       this.exports.set(exportRecord.id, exportRecord);
       this._record(actor, workspaceId, "export.created", "export", exportRecord.id, { revisionId, renderTaskId, approvalId });
       return exportRecord;
@@ -717,7 +754,12 @@ export class ControlPlane {
     if (exportRecord.state !== "succeeded" || !exportRecord.downloadUrl || !exportRecord.downloadUrlExpiresAt) {
       throw new DependencyUnavailableError();
     }
-    if (Date.parse(exportRecord.downloadUrlExpiresAt) <= Date.parse(this.clock())) throw new DependencyUnavailableError();
+    if (Date.parse(exportRecord.downloadUrlExpiresAt) <= Date.parse(this.clock())) {
+      const output = renderTask.previewAssetId ? this.assets.get(renderTask.previewAssetId) : null;
+      if (!this.objectStore || !output?.objectKey) throw new DependencyUnavailableError();
+      exportRecord.downloadUrl = this.objectStore.downloadUrl(output.objectKey);
+      exportRecord.downloadUrlExpiresAt = expiresOneHourAfter(this.clock());
+    }
     return clone(exportRecord);
   }
 
@@ -869,14 +911,14 @@ function mediaProjection(controlPlane, asset) {
   const durationMs = Number.isInteger(source.durationMs ?? source.duration_ms) && (source.durationMs ?? source.duration_ms) >= 0
     ? (source.durationMs ?? source.duration_ms) : 1000;
   const captions = Array.isArray(source.captions) ? source.captions.filter(isPlainObject).map((caption, index) => ({
-    url: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "captions", index, expiresAt }),
+    url: controlPlane.signObjectUrl({ assetId: asset.id, objectKey: caption.objectKey ?? asset.objectKey, purpose: "captions", index, expiresAt }),
     expiresAt,
     language: captionLanguage(caption.language),
     kind: ["subtitles", "captions", "descriptions"].includes(caption.kind) ? caption.kind : "subtitles",
     label: typeof caption.label === "string" && caption.label.trim() ? caption.label.slice(0, 100) : "字幕"
   })) : [];
   return {
-    previewUrl: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "preview", expiresAt }),
+    previewUrl: controlPlane.signObjectUrl({ assetId: asset.id, objectKey: asset.objectKey, purpose: "preview", expiresAt }),
     expiresAt,
     contentType,
     dimensions: { width, height },
@@ -900,7 +942,7 @@ function assetForApi(controlPlane, asset) {
     }
     result.upload = {
       uploadId: asset.uploadId,
-      uploadUrl: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "upload", expiresAt: asset.uploadExpiresAt }),
+      uploadUrl: controlPlane.signObjectUrl({ assetId: asset.id, objectKey: asset.objectKey, purpose: "upload", contentType: asset.contentType, expiresAt: asset.uploadExpiresAt }),
       method: "PUT",
       headers: { "Content-Type": asset.contentType ?? "application/octet-stream" },
       expiresAt: asset.uploadExpiresAt

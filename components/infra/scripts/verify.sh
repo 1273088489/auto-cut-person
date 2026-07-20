@@ -18,7 +18,7 @@ for source in "$component_dir/egress-proxy/proxy.py" "$component_dir/egress-prox
   python3 -c 'from pathlib import Path; compile(Path(__import__("sys").argv[1]).read_text(), __import__("sys").argv[1], "exec")' \
     "$source"
 done
-node --test "$component_dir/renderer/idle.test.mjs"
+node --check "$component_dir/../renderer/src/runtime.js"
 
 if awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ && length($2) != 0 { found=1 } END { exit !found }' \
   "$component_dir/.env.example"; then

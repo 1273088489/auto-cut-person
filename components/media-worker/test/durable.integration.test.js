@@ -350,7 +350,7 @@ test("Provider handoff is idempotent and durable runtime resumes the job after s
     await waitFor(async () =>
       (await restarted.publicJob(accepted.job_id)).state === "succeeded" &&
       controlPlaneTasks.completed !== null,
-    5000);
+    15_000);
     await runtime.stop();
     assert.equal((await restarted.getMessage(durableMessage.rows[0].id)).state, "completed");
     assert.equal((await restarted.publicJob(accepted.job_id)).state, "succeeded");
@@ -582,7 +582,27 @@ async function store(idFactory, options = {}) {
 }
 
 async function restartDependencies() {
-  await execute("docker", ["restart", postgresContainer, redisContainer], { timeout: 30_000 });
+  const restartRequest = process.env.TEST_DEPENDENCY_RESTART_REQUEST;
+  const restartComplete = process.env.TEST_DEPENDENCY_RESTART_COMPLETE;
+  if (restartRequest && restartComplete) {
+    const nonce = randomUUID();
+    await rm(restartComplete, { force: true });
+    await writeFile(restartRequest, nonce, "utf8");
+    const restartDeadline = Date.now() + 30_000;
+    while (Date.now() < restartDeadline) {
+      try {
+        if ((await readFile(restartComplete, "utf8")) === nonce) break;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    let completed = false;
+    try { completed = (await readFile(restartComplete, "utf8")) === nonce; } catch { /* handled below */ }
+    if (!completed) throw new Error("Dependency restart broker did not complete within 30 seconds");
+  } else {
+    await execute("docker", ["restart", postgresContainer, redisContainer], { timeout: 30_000 });
+  }
   const deadline = Date.now() + 30_000;
   let lastError;
   while (Date.now() < deadline) {

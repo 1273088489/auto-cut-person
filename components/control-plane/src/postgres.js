@@ -46,14 +46,20 @@ export class PostgresControlPlane {
     migrations = {},
     idFactory = () => randomUUID(),
     clock = () => new Date().toISOString(),
-    signObjectUrl = syntheticObjectSigner
+    signObjectUrl = syntheticObjectSigner,
+    objectStore = null
   } = {}) {
     if (pool && connection) throw new TypeError("Provide pool or connection, not both");
     this.pool = pool ?? createPostgresPool({ ...poolOptions, ...(connection ? { connectionString: connection } : {}) });
     this.migrations = migrations;
     this.idFactory = idFactory;
     this.clock = clock;
-    this.signObjectUrl = signObjectUrl;
+    this.objectStore = objectStore;
+    this.signObjectUrl = objectStore
+      ? ({ objectKey, purpose, contentType }) => purpose === "upload"
+        ? objectStore.uploadUrl(objectKey, contentType ?? "application/octet-stream")
+        : objectStore.downloadUrl(objectKey)
+      : signObjectUrl;
     this.ready = false;
     this.startPromise = null;
     this.closePromise = null;
@@ -432,6 +438,9 @@ export class PostgresControlPlane {
       const exists = await client.query("SELECT 1 FROM projects WHERE workspace_id = $1 AND id = $2", [workspace, project]);
       if (exists.rowCount === 0) throw new ResourceNotFoundError();
       const assetId = `asset_${this.idFactory()}`;
+      const assignedObjectKey = safeUploadIntent && this.objectStore
+        ? this.objectStore.key({ workspaceId: workspace, assetId })
+        : objectKey;
       const status = safeUploadIntent ? "pending_upload" : "ready";
       const result = await client.query(`
         INSERT INTO assets(
@@ -442,7 +451,7 @@ export class PostgresControlPlane {
         RETURNING *
       `, [
         assetId, workspace, project, required(kind, "kind"),
-        objectKey === null ? null : required(objectKey, "objectKey"),
+        assignedObjectKey === null ? null : required(assignedObjectKey, "objectKey"),
         JSON.stringify(safeUploadIntent), JSON.stringify(safeMetadata), status,
         safeUploadIntent ? `upload_${assetId}` : null,
         safeUploadIntent?.contentType ?? null,
@@ -486,8 +495,16 @@ export class PostgresControlPlane {
         if (current.status === "ready") return assetForApi(this, current);
         throw new ConflictError("asset upload is not active", "INVALID_STATE_TRANSITION");
       }
-      const nextContentType = contentType === null ? current.contentType : required(contentType, "contentType");
-      const nextByteSize = byteSize === null ? current.byteSize : validateByteSize(byteSize);
+      const verified = this.objectStore && current.objectKey ? await this.objectStore.head(current.objectKey) : null;
+      if (verified && current.uploadIntent?.byteSize !== undefined && verified.byteSize !== current.uploadIntent.byteSize) {
+        throw new ConflictError("uploaded object size does not match the upload intent", "UPLOAD_VERIFICATION_FAILED");
+      }
+      if (verified && current.uploadIntent?.contentType && verified.contentType !== current.uploadIntent.contentType) {
+        throw new ConflictError("uploaded object type does not match the upload intent", "UPLOAD_VERIFICATION_FAILED");
+      }
+      const nextContentType = verified?.contentType ?? (contentType === null ? current.contentType : required(contentType, "contentType"));
+      const nextByteSize = verified?.byteSize ?? (byteSize === null ? current.byteSize : validateByteSize(byteSize));
+      const nextEtag = verified?.etag ?? (etag === null ? null : required(etag, "etag"));
       const result = await client.query(`
         UPDATE assets
         SET status = 'ready', upload_id = NULL, upload_intent = NULL,
@@ -495,7 +512,7 @@ export class PostgresControlPlane {
             byte_size = $5, etag = $6
         WHERE workspace_id = $1 AND id = $2
         RETURNING *
-      `, [workspace, id, `synthetic/${workspace}/${id}`, nextContentType, nextByteSize, etag === null ? null : required(etag, "etag")]);
+      `, [workspace, id, `synthetic/${workspace}/${id}`, nextContentType, nextByteSize, nextEtag]);
       await this._record(client, actor, workspace, "asset.upload_completed", "asset", id);
       return assetForApi(this, assetRow(result.rows[0]));
     });
@@ -558,6 +575,16 @@ export class PostgresControlPlane {
     if (!Number.isInteger(maxRetries) || maxRetries < 0) throw new ValidationError("maxRetries must be a non-negative integer");
     const safeInput = projectTaskInput(type, input);
     await this._workspace(this.pool, actor, workspace);
+    if (type === "render") {
+      const sourceAssetId = safeInput?.source_asset_id ?? safeInput?.asset_id;
+      if (typeof sourceAssetId !== "string") throw new ValidationError("render tasks require source_asset_id");
+      const source = await this.pool.query(
+        "SELECT 1 FROM assets WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND status = 'ready'",
+        [workspace, projectId, sourceAssetId]
+      );
+      if (source.rowCount === 0) throw new ConflictError("render source asset is not ready", "INVALID_REQUEST");
+      if (safeInput.profile !== "vertical") throw new ValidationError("render profile must be vertical");
+    }
     if (type === "render" && revisionId !== null) {
       const current = await this.pool.query(`
         SELECT p.version = r.version + 1 AS current
@@ -901,6 +928,32 @@ export class PostgresControlPlane {
       `, [...values, worker]);
       if (result.rowCount === 0) return null;
       const task = taskRow(result.rows[0]);
+      if (task.type === "render" && task.revisionId) {
+        const descriptor = await client.query(`
+          SELECT r.manifest, a.id AS source_asset_id, a.object_key AS source_object_key,
+                 a.content_type AS source_content_type, a.byte_size AS source_byte_size
+          FROM revisions r
+          LEFT JOIN assets a ON a.workspace_id = r.workspace_id
+            AND a.id = COALESCE(($2::jsonb->>'source_asset_id'), ($2::jsonb->>'asset_id'))
+            AND a.status = 'ready'
+          WHERE r.workspace_id = $1 AND r.id = $3
+        `, [task.workspaceId, JSON.stringify(task.input ?? {}), task.revisionId]);
+        if (descriptor.rowCount === 1) {
+          task.renderDescriptor = {
+            revisionId: task.revisionId,
+            manifest: descriptor.rows[0].manifest,
+            sourceAssetId: descriptor.rows[0].source_asset_id,
+            sourceObjectKey: descriptor.rows[0].source_object_key,
+            sourceUrl: descriptor.rows[0].source_object_key && this.objectStore ? this.objectStore.signUrl({ key: descriptor.rows[0].source_object_key, method: "GET", expiresInSeconds: 300, publicUrl: false }) : null,
+            sourceContentType: descriptor.rows[0].source_content_type,
+            sourceByteSize: descriptor.rows[0].source_byte_size === null ? null : Number(descriptor.rows[0].source_byte_size)
+          };
+          if (this.objectStore) {
+            task.renderDescriptor.outputObjectKey = this.objectStore.key({ workspaceId: task.workspaceId, assetId: task.id, purpose: "render" });
+            task.renderDescriptor.outputUploadUrl = this.objectStore.signUrl({ key: task.renderDescriptor.outputObjectKey, method: "PUT", contentType: "video/mp4", expiresInSeconds: 900, publicUrl: false });
+          }
+        }
+      }
       await this._record(client, { userId: worker }, task.workspaceId, "task.leased", "task", task.id, {
         leaseToken: String(result.rows[0].lease_token)
       });
@@ -937,16 +990,67 @@ export class PostgresControlPlane {
     const safeResult = result === null ? null : projectPersistableData(result);
     const safeError = error === null ? null : sanitizeErrorContract(error);
     const completed = await this._transaction(async (client) => {
+      const currentTask = await client.query("SELECT type FROM tasks WHERE workspace_id = $1 AND id = $2 AND status = 'in_progress' AND lease_owner = $3 AND lease_token = $4::bigint FOR UPDATE", [workspace, id, worker, token]);
+      if (currentTask.rowCount === 0) {
+        await this._sweepExpiredTasks(client, workspace);
+        return null;
+      }
       const statusReference = {
         state,
         source: "worker",
         detail: safeError,
         updatedAt: new Date().toISOString()
       };
+      let previewAssetId = state === "succeeded" && currentTask.rows[0].type === "render" && isPlainObject(safeResult)
+        ? (safeResult.preview_asset_id ?? safeResult.output_asset_id ?? null) : null;
+      let renderReceiptId = null;
+      let outputProvenance = null;
+      if (state === "succeeded" && currentTask.rows[0].type === "render" && isPlainObject(safeResult) && safeResult.output_object_key && this.objectStore) {
+        const expectedObjectKey = this.objectStore.key({ workspaceId: workspace, assetId: id, purpose: "render" });
+        if (safeResult.output_object_key !== expectedObjectKey) throw new ValidationError("render output object key does not match the lease");
+        const receipt = safeResult.render_receipt ?? safeResult.receipt;
+        if (!isPlainObject(receipt) || receipt.validation?.probePassed !== true || receipt.validation?.fullDecodePassed !== true) {
+          throw new ValidationError("render receipt must prove probe and full decode validation");
+        }
+        const head = await this.objectStore.head(safeResult.output_object_key);
+        if (head.contentType !== "video/mp4" || !Number.isInteger(head.byteSize) || head.byteSize < 1 || typeof head.etag !== "string" || head.etag.length === 0) {
+          throw new ValidationError("render output object facts are invalid");
+        }
+        const taskInfo = await client.query("SELECT project_id FROM tasks WHERE workspace_id = $1 AND id = $2", [workspace, id]);
+        const assetId = `asset_${this.idFactory()}`;
+        await client.query(`INSERT INTO assets(id, workspace_id, project_id, kind, object_key, metadata, status, content_type, byte_size, etag) VALUES ($1,$2,$3,'video',$4,$5::jsonb,'ready',$6,$7,$8)`, [assetId, workspace, taskInfo.rows[0].project_id, safeResult.output_object_key, JSON.stringify({ media: safeResult.media ?? {} }), head.contentType, head.byteSize, head.etag]);
+        previewAssetId = assetId;
+        outputProvenance = {
+          objectKey: safeResult.output_object_key,
+          etag: head.etag,
+          byteSize: head.byteSize,
+          contentType: head.contentType,
+          media: safeResult.media ?? {}
+        };
+      }
+      if (previewAssetId !== null) {
+        const asset = await client.query("SELECT 1 FROM assets WHERE workspace_id = $1 AND id = $2 AND status = 'ready'", [workspace, previewAssetId]);
+        if (asset.rowCount === 0) throw new ResourceNotFoundError();
+        if (currentTask.rows[0].type === "render" && state === "succeeded") {
+          const taskFacts = await client.query("SELECT revision_id FROM tasks WHERE workspace_id = $1 AND id = $2", [workspace, id]);
+          const receipt = isPlainObject(safeResult) ? safeResult.render_receipt ?? safeResult.receipt ?? null : null;
+          if (receipt !== null) {
+            renderReceiptId = `receipt_${this.idFactory()}`;
+            await client.query(`
+              INSERT INTO render_receipts(id, workspace_id, revision_id, task_id, output_asset_id, provenance, receipt)
+              VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
+            `, [renderReceiptId, workspace, taskFacts.rows[0].revision_id, id, previewAssetId, JSON.stringify(outputProvenance ?? {}), JSON.stringify(receipt)]);
+          }
+        }
+      }
       const updated = await client.query(`
         UPDATE tasks
         SET status = $6, status_reference = $7::jsonb,
             result = $8::jsonb, error = $9::jsonb, updated_at = now(),
+            preview_asset_id = COALESCE($10, preview_asset_id),
+            output_asset_id = COALESCE($10, output_asset_id),
+            render_receipt = CASE WHEN $10 IS NOT NULL THEN $11::jsonb ELSE render_receipt END,
+            output_provenance = CASE WHEN $10 IS NOT NULL THEN $12::jsonb ELSE output_provenance END,
             lease_owner = NULL, lease_expires_at = NULL
         WHERE workspace_id = $1 AND id = $2 AND status = 'in_progress'
           AND lease_owner = $3 AND lease_token = $4::bigint
@@ -955,7 +1059,9 @@ export class PostgresControlPlane {
         RETURNING *
       `, [
         workspace, id, worker, token, true, state, JSON.stringify(statusReference),
-        JSON.stringify(safeResult), JSON.stringify(safeError)
+        JSON.stringify(safeResult), JSON.stringify(safeError), previewAssetId,
+        JSON.stringify(isPlainObject(safeResult) ? safeResult.render_receipt ?? safeResult.receipt ?? null : null),
+        JSON.stringify(outputProvenance)
       ]);
       if (updated.rowCount === 0) {
         await this._sweepExpiredTasks(client, workspace);
@@ -1105,10 +1211,20 @@ export class PostgresControlPlane {
         FOR UPDATE OF p, r, a, t, m
       `, [workspace, approval, revision, renderTask]);
       if (valid.rowCount === 0) throw new ApprovalRequiredError();
+      const preview = this.objectStore ? await client.query(`
+        SELECT a.object_key, rr.id AS render_receipt_id
+        FROM tasks t JOIN assets a ON a.workspace_id = t.workspace_id AND a.id = t.preview_asset_id
+        LEFT JOIN render_receipts rr ON rr.workspace_id = t.workspace_id AND rr.task_id = t.id
+        WHERE t.workspace_id = $1 AND t.id = $2 AND a.status = 'ready'
+      `, [workspace, renderTask]) : { rowCount: 0, rows: [] };
+      const outputKey = preview.rows[0]?.object_key ?? null;
+      const renderReceiptId = preview.rows[0]?.render_receipt_id ?? null;
+      const outputUrl = outputKey ? this.objectStore.downloadUrl(outputKey) : null;
+      const outputExpiry = outputUrl ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
       const result = await client.query(`
-        INSERT INTO exports(id, workspace_id, revision_id, render_task_id, approval_id, profile, state)
-        VALUES ($1, $2, $3, $4, $5, $6, 'queued') RETURNING *
-      `, [`export_${this.idFactory()}`, workspace, revision, renderTask, approval, safeProfile]);
+        INSERT INTO exports(id, workspace_id, revision_id, render_task_id, approval_id, profile, state, download_url, download_url_expires_at, render_receipt_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *
+      `, [`export_${this.idFactory()}`, workspace, revision, renderTask, approval, safeProfile, outputUrl ? "succeeded" : "queued", outputUrl, outputExpiry, renderReceiptId]);
       const record = exportRow(result.rows[0]);
       await this._record(client, actor, workspace, "export.created", "export", record.id, { revisionId: revision, renderTaskId: renderTask, approvalId: approval });
       return record;
@@ -1196,8 +1312,17 @@ export class PostgresControlPlane {
         throw new ApprovalRequiredError();
       }
       const record = exportRow(result.rows[0]);
-      if (record.state !== "succeeded" || !record.downloadUrl || !record.downloadUrlExpiresAt || Date.parse(record.downloadUrlExpiresAt) <= Date.parse(this.clock())) {
+      if (record.state !== "succeeded" || !record.downloadUrl || !record.downloadUrlExpiresAt) {
         throw new DependencyUnavailableError();
+      }
+      if (Date.parse(record.downloadUrlExpiresAt) <= Date.parse(this.clock())) {
+        if (!this.objectStore) throw new DependencyUnavailableError();
+        const output = await client.query(`SELECT a.object_key FROM tasks t JOIN assets a ON a.workspace_id = t.workspace_id AND a.id = t.preview_asset_id WHERE t.workspace_id = $1 AND t.id = $2 AND a.status = 'ready'`, [workspace, record.renderTaskId]);
+        if (output.rowCount === 0) throw new DependencyUnavailableError();
+        const freshUrl = this.objectStore.downloadUrl(output.rows[0].object_key);
+        const freshExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+        const updated = await client.query("UPDATE exports SET download_url = $3, download_url_expires_at = $4 WHERE workspace_id = $1 AND id = $2 RETURNING *", [workspace, id, freshUrl, freshExpiry]);
+        return exportRow(updated.rows[0]);
       }
       return record;
     });
@@ -1371,14 +1496,14 @@ function mediaProjection(controlPlane, asset) {
   const durationValue = source.durationMs ?? source.duration_ms;
   const durationMs = Number.isInteger(durationValue) && durationValue >= 0 ? durationValue : 1000;
   const captions = Array.isArray(source.captions) ? source.captions.filter(isPlainObject).map((caption, index) => ({
-    url: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "captions", index, expiresAt }),
+    url: controlPlane.signObjectUrl({ assetId: asset.id, objectKey: caption.objectKey ?? asset.objectKey, purpose: "captions", index, expiresAt }),
     expiresAt,
     language: captionLanguage(caption.language),
     kind: ["subtitles", "captions", "descriptions"].includes(caption.kind) ? caption.kind : "subtitles",
     label: typeof caption.label === "string" && caption.label.trim() ? caption.label.slice(0, 100) : "字幕"
   })) : [];
   return {
-    previewUrl: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "preview", expiresAt }),
+    previewUrl: controlPlane.signObjectUrl({ assetId: asset.id, objectKey: asset.objectKey, purpose: "preview", expiresAt }),
     expiresAt,
     contentType,
     dimensions: { width, height },
@@ -1403,7 +1528,7 @@ function assetForApi(controlPlane, asset) {
     const expiresAt = new Date(new Date(controlPlane.clock()).getTime() + 60 * 60 * 1000).toISOString();
     result.upload = {
       uploadId: asset.uploadId,
-      uploadUrl: controlPlane.signObjectUrl({ assetId: asset.id, purpose: "upload", expiresAt }),
+      uploadUrl: controlPlane.signObjectUrl({ assetId: asset.id, objectKey: asset.objectKey, purpose: "upload", contentType: asset.contentType, expiresAt }),
       method: "PUT",
       headers: { "Content-Type": asset.contentType ?? "application/octet-stream" },
       expiresAt

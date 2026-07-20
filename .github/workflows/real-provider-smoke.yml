@@ -1,0 +1,30 @@
+name: Real Provider Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved:
+        description: Type APPROVED after budget and credential review
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: inputs.approved == 'APPROVED'
+    environment: real-provider-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm --prefix components/e2e ci --ignore-scripts
+      - name: Single budget-bounded request
+        run: npm --prefix components/e2e run test:smoke
+        env:
+          REAL_PROVIDER_SMOKE: "1"
+          REAL_PROVIDER_MAX_REQUESTS: "1"
+          REAL_PROVIDER_MAX_COST_USD: "0.10"
+          REAL_PROVIDER_TOKEN: ${{ secrets.REAL_PROVIDER_TOKEN }}

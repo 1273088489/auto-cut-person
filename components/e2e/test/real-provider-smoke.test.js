@@ -4,7 +4,7 @@ import { failureScenario, report, scenario } from "./evidence.js";
 
 test("real-provider smoke is opt-in, budget-gated, and never logs credentials or full responses", (t) => {
   if (process.env.E2E_REAL_PROVIDER !== "1") {
-    const evidence = scenario("components/e2e", "real-provider-smoke", "explicit opt-in", "disabled", "environment_blocked");
+    const evidence = scenario("components/e2e", "real-provider-smoke", "explicit opt-in", "disabled", "not_run_policy");
     report(evidence);
     t.skip(JSON.stringify(evidence));
     return;
@@ -27,6 +27,6 @@ test("real-provider smoke is opt-in, budget-gated, and never logs credentials or
   assert.equal(endpoint.search, "", context("provider endpoint without query", "query present"));
   assert.ok(!/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(endpoint.hostname), context("public reviewed provider host", endpoint.hostname));
   assert.ok(process.env.E2E_PROVIDER_KEY, context("provider key injected through environment", "missing"));
-  report(scenario("components/e2e", "real-provider-smoke", "one bounded HTTPS request without response logging", "policy gate only; no network call", "environment_blocked"));
+  report(scenario("components/e2e", "real-provider-smoke", "one bounded HTTPS request without response logging", "policy gate only; no network call", "not_run_policy"));
   t.skip("policy gate only: this suite intentionally makes no network request");
 });

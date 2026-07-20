@@ -24,6 +24,8 @@ services:
       - postgres_password
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     networks:
       - app-internal
     healthcheck:
@@ -54,6 +56,8 @@ services:
       - /tmp:size=1m,mode=0700,uid=999,gid=1000
     volumes:
       - redis-data:/data
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     networks:
       - app-internal
     healthcheck:
@@ -144,6 +148,40 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+  object-gateway:
+    <<: *service-defaults
+    profiles: ["application"]
+    build:
+      context: ./object-gateway
+      dockerfile: Dockerfile
+    image: ${OBJECT_GATEWAY_IMAGE:-auto-cut/object-gateway:local}
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      PORT: 9443
+      OBJECT_GATEWAY_UPSTREAM: http://minio:9000
+      OBJECT_GATEWAY_CERT_FILE: /run/secrets/object_gateway_cert
+      OBJECT_GATEWAY_KEY_FILE: /run/secrets/object_gateway_key
+    secrets:
+      - object_gateway_cert
+      - object_gateway_key
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m,mode=0700,uid=1000,gid=1000
+    ports:
+      - "127.0.0.1:${OBJECT_GATEWAY_PORT:-9443}:9443"
+    networks:
+      - app-internal
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.env.NODE_TLS_REJECT_UNAUTHORIZED='0';fetch('https://127.0.0.1:9443/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
 
   new-api-postgres:
     <<: *service-defaults
@@ -311,6 +349,8 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+      object-gateway:
+        condition: service_healthy
     environment:
       PGHOST: postgres
       PGPORT: 5432
@@ -318,10 +358,17 @@ services:
       PGUSER: ${AUTOCUT_DB_USER:-autocut}
       PGPASSWORD_FILE: /run/secrets/postgres_password
       CONTROL_PLANE_AUTH_FILE: /run/secrets/control_plane_auth
+      OBJECT_STORE_ENDPOINT: http://minio:9000
+      OBJECT_STORE_PUBLIC_ENDPOINT: ${OBJECT_STORE_PUBLIC_ENDPOINT:-https://127.0.0.1:9443}
+      OBJECT_STORE_ACCESS_KEY_FILE: /run/secrets/object_store_worker_access_key
+      OBJECT_STORE_SECRET_KEY_FILE: /run/secrets/object_store_worker_secret_key
+      OBJECT_BUCKET: ${OBJECT_BUCKET:-autocut}
       SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-10000}
     secrets:
       - postgres_password
       - control_plane_auth
+      - object_store_worker_access_key
+      - object_store_worker_secret_key
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=1000,gid=1000
     read_only: true
@@ -386,7 +433,7 @@ services:
       NO_PROXY: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
       no_proxy: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
     extra_hosts:
-      - "provider.invalid=11.254.0.10"
+      - "provider.invalid=${SYNTHETIC_PROVIDER_IP:-11.254.0.10}"
     secrets:
       - postgres_password
       - redis_password
@@ -423,24 +470,32 @@ services:
       additional_contexts:
         renderer_toolchain_archive: ${RENDERER_TOOLCHAIN_DIR:-.runtime/toolchains}
     image: ${RENDERER_IMAGE:-auto-cut/renderer:local}
-    entrypoint: ["node", "/opt/auto-cut/renderer-idle.mjs"]
+    entrypoint: ["node", "/opt/renderer/src/runtime.js"]
+    environment:
+      CONTROL_PLANE_BASE_URL: http://control-plane:3000
+      CONTROL_PLANE_SERVICE_TOKEN_FILE: /run/secrets/control_plane_renderer_token
+      RENDERER_ID: ${RENDERER_ID:-renderer-local}
+      RENDERER_PORT: 3002
+      RENDERER_WORK_ROOT: /work/runtime
+    secrets:
+      - control_plane_renderer_token
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=0700,uid=10001,gid=10001
-    volumes:
-      - renderer-work:/work
-      - ./renderer/idle.mjs:/opt/auto-cut/renderer-idle.mjs:ro
+      - /work:size=512m,mode=0700,uid=10001,gid=10001
     networks:
       - app-internal
     depends_on:
       minio-init:
         condition: service_completed_successfully
+      control-plane:
+        condition: service_healthy
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD", "node", "/opt/renderer/scripts/container-healthcheck.js"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/readyz').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
       retries: 5
       start_period: 30s
 
@@ -470,7 +525,7 @@ services:
       - /tmp:size=8m,mode=0700,uid=${LOCAL_UID:-1000},gid=${LOCAL_GID:-1000}
     networks:
       synthetic-provider-net:
-        ipv4_address: 11.254.0.10
+        ipv4_address: ${SYNTHETIC_PROVIDER_IP:-11.254.0.10}
         aliases:
           - provider.invalid
     cap_drop:
@@ -539,7 +594,7 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 11.254.0.0/24
+        - subnet: ${SYNTHETIC_PROVIDER_SUBNET:-11.254.0.0/24}
   egress-uplink:
     name: ${COMPOSE_PROJECT_NAME:-auto-cut-local}-egress-uplink
 
@@ -582,6 +637,8 @@ secrets:
     file: ${SECRETS_DIR:-.runtime/secrets}/worker_gateway_token
   control_plane_worker_token:
     file: ${SECRETS_DIR:-.runtime/secrets}/control_plane_worker_token
+  control_plane_renderer_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/control_plane_renderer_token
   agnes_webhook_secret:
     file: ${SECRETS_DIR:-.runtime/secrets}/agnes_webhook_secret
   new_api_gateway_token:
@@ -594,3 +651,7 @@ secrets:
     file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_cert.pem
   synthetic_provider_key:
     file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_key.pem
+  object_gateway_cert:
+    file: ${SECRETS_DIR:-.runtime/secrets}/object_gateway_cert.pem
+  object_gateway_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/object_gateway_key.pem

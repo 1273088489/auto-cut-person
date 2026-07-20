@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createHttpService } from "./http.js";
 import { ControlPlane } from "./index.js";
 import { PostgresControlPlane } from "./postgres.js";
+import { S3ObjectStore } from "./object-store.js";
 
 const host = process.env.HOST ?? "127.0.0.1";
 const port = parsePositiveInteger(process.env.PORT ?? "3000", "PORT", { allowZero: true });
@@ -78,12 +79,33 @@ export function createRuntimeControlPlane(environment) {
     if (password) poolOptions.password = password;
   }
   return new PostgresControlPlane({
+    objectStore: createObjectStore(environment),
     poolOptions,
     migrations: {
       lockTimeoutMs: parsePositiveInteger(environment.MIGRATION_LOCK_TIMEOUT_MS ?? "10000", "MIGRATION_LOCK_TIMEOUT_MS"),
       statementTimeoutMs: parsePositiveInteger(environment.MIGRATION_STATEMENT_TIMEOUT_MS ?? "60000", "MIGRATION_STATEMENT_TIMEOUT_MS")
     }
   });
+}
+
+function createObjectStore(environment) {
+  const endpoint = environment.OBJECT_STORE_ENDPOINT;
+  const accessKey = readOptionalSecret(environment.OBJECT_STORE_ACCESS_KEY_FILE, environment.OBJECT_STORE_ACCESS_KEY);
+  const secretKey = readOptionalSecret(environment.OBJECT_STORE_SECRET_KEY_FILE, environment.OBJECT_STORE_SECRET_KEY);
+  if (!endpoint || !accessKey || !secretKey || !environment.OBJECT_BUCKET) return null;
+  return new S3ObjectStore({
+    endpoint,
+    publicEndpoint: environment.OBJECT_STORE_PUBLIC_ENDPOINT ?? "https://objects.auto-cut.invalid",
+    bucket: environment.OBJECT_BUCKET,
+    accessKey,
+    secretKey,
+    region: environment.OBJECT_STORE_REGION ?? "us-east-1"
+  });
+}
+
+function readOptionalSecret(file, value) {
+  if (file) return readFileSync(file, "utf8").trim();
+  return value?.trim() || null;
 }
 
 function parsePositiveInteger(value, name, { allowZero = false } = {}) {

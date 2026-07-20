@@ -230,7 +230,7 @@ paths:
       security: [{ bearerAuth: [] }]
       x-authorized-roles: [owner, admin, member]
       parameters: [{ $ref: '#/components/parameters/WorkspaceId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [type, revision_id], properties: { type: { type: string, enum: [generation, render, export] }, project_id: { type: string }, revision_id: { type: string }, input: { type: object, additionalProperties: true } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [type, revision_id], properties: { type: { type: string, enum: [generation, render, export] }, project_id: { type: string }, revision_id: { type: string }, input: { type: object, additionalProperties: true, description: "Render input must contain the selected ready source_asset_id and profile vertical." } } } } } }
       responses:
         '202': { description: Task queued, content: { application/json: { schema: { $ref: '../../schemas/v1/control-plane.schema.json#/$defs/Task' } } } }
         '400': { $ref: '#/components/responses/BadRequest' }

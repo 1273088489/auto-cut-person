@@ -46,7 +46,8 @@ test("migrations serialize startup and upgrade legacy task state", async () => {
       "002_contract_reconciliation.sql",
       "003_control_persistence.sql",
       "004_web_runtime_contract.sql",
-      "005_revision_approval_gate.sql"
+      "005_revision_approval_gate.sql",
+      "006_render_receipts.sql"
     ]);
     await Promise.all([left.close(), right.close()]);
 
@@ -74,12 +75,14 @@ test("empty migration rollback scripts execute conditionally", async () => {
   await withDatabase(async (url) => {
     const adapter = new PostgresControlPlane({ connection: url });
     await adapter.start();
+    const down006 = await readFile(resolve(migrationsPath, "006_render_receipts.down.sql"), "utf8");
     const down005 = await readFile(resolve(migrationsPath, "005_revision_approval_gate.down.sql"), "utf8");
     const down004 = await readFile(resolve(migrationsPath, "004_web_runtime_contract.down.sql"), "utf8");
     const down003 = await readFile(resolve(migrationsPath, "003_control_persistence.down.sql"), "utf8");
     const down002 = await readFile(resolve(migrationsPath, "002_contract_reconciliation.down.sql"), "utf8");
     const rollbackClient = await adapter.pool.connect();
     try {
+      await rollbackClient.query(down006);
       await rollbackClient.query(down005);
       await rollbackClient.query(down004);
       const rolledBack004 = await rollbackClient.query(`
@@ -143,6 +146,7 @@ test("empty migration rollback scripts execute conditionally", async () => {
 
     const client = await restarted.pool.connect();
     try {
+      await client.query(down006);
       await client.query(down005);
       await client.query(down004);
       await client.query(down003);
@@ -228,6 +232,7 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
       projectId: primaryProject.id,
       revisionId: revision.id,
       type: "render",
+      input: { source_asset_id: readyAsset.id, profile: "vertical" },
       idempotencyKey: "render-key-0001"
     });
     const generation = await first.createTask(owner, {
@@ -494,7 +499,8 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
       approvalId: approval.id, idempotencyKey: "export-key-0001"
     }), ApprovalRequiredError);
     await assert.rejects(() => second.createTask(owner, {
-      workspaceId: workspace.id, revisionId: revision.id, type: "render", idempotencyKey: "stale-render-after-revision"
+      workspaceId: workspace.id, projectId: primaryProject.id, revisionId: revision.id, type: "render",
+      input: { source_asset_id: readyAsset.id, profile: "vertical" }, idempotencyKey: "stale-render-after-revision"
     }), StaleRevisionError);
     const gateAudit = await second.pool.query(`
       SELECT action, count(*)::integer AS count FROM audit_records
@@ -517,6 +523,76 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
     await service.stop();
     await service.stop();
     assert.equal(second.isReady(), false);
+  });
+});
+
+test("verified render publication persists a receipt and links the reused export", async () => {
+  await withDatabase(async (url) => {
+    let sequence = 0;
+    const objectStore = {
+      key: ({ workspaceId, assetId, purpose = "source" }) => `private/${workspaceId}/${purpose}/${assetId}`,
+      uploadUrl: (key) => `https://objects.invalid/${key}?operation=put`,
+      downloadUrl: (key) => `https://objects.invalid/${key}?operation=get`,
+      signUrl: ({ key, method }) => `http://minio.invalid/${key}?method=${method}`,
+      async head(key) {
+        return { byteSize: key.includes("/render/") ? 8192 : 4096, contentType: "video/mp4", etag: `etag-${key.split("/").at(-1)}` };
+      }
+    };
+    const adapter = new PostgresControlPlane({ connection: url, objectStore, idFactory: () => `receipt-${++sequence}` });
+    await adapter.start();
+    try {
+      const workspace = await adapter.createWorkspace(owner, { name: "Receipt workspace", idempotencyKey: "receipt-workspace-key" });
+      const project = await adapter.createProject(owner, { workspaceId: workspace.id, name: "Receipt project", idempotencyKey: "receipt-project-key" });
+      const revision = await adapter.createRevision(owner, {
+        workspaceId: workspace.id, projectId: project.id, manifest: { title: "Synthetic receipt" }, idempotencyKey: "receipt-revision-key"
+      });
+      const source = await adapter.createAsset(owner, {
+        workspaceId: workspace.id, projectId: project.id, kind: "video",
+        uploadIntent: { contentType: "video/mp4", byteSize: 4096 }, idempotencyKey: "receipt-source-key"
+      });
+      await adapter.completeAssetUpload(owner, workspace.id, source.id, { idempotencyKey: "receipt-source-complete-key" });
+      const render = await adapter.createTask(owner, {
+        workspaceId: workspace.id, projectId: project.id, revisionId: revision.id, type: "render",
+        input: { source_asset_id: source.id, profile: "vertical" }, idempotencyKey: "receipt-render-key"
+      });
+      const lease = await adapter.claimTask({ workspaceId: workspace.id, workerId: "renderer-local", taskType: "render", leaseSeconds: 60 });
+      assert.equal(lease.id, render.id);
+      assert.equal(lease.renderDescriptor.sourceAssetId, source.id);
+      const completed = await adapter.completeTaskLease({
+        workspaceId: workspace.id, taskId: render.id, workerId: "renderer-local", leaseToken: lease.leaseToken, state: "succeeded",
+        result: {
+          output_object_key: lease.renderDescriptor.outputObjectKey,
+          media: { width: 360, height: 640, durationMs: 4000, contentType: "video/mp4", captions: [] },
+          render_receipt: { schemaVersion: "1.0", validation: { probePassed: true, fullDecodePassed: true } }
+        }
+      });
+      assert.ok(completed.previewAssetId);
+      const receiptFacts = await adapter.pool.query(`
+        SELECT rr.id, rr.task_id, rr.output_asset_id, rr.receipt, rr.provenance,
+               t.preview_asset_id, t.output_asset_id
+        FROM render_receipts rr JOIN tasks t ON t.workspace_id = rr.workspace_id AND t.id = rr.task_id
+        WHERE rr.workspace_id = $1 AND rr.task_id = $2
+      `, [workspace.id, render.id]);
+      assert.equal(receiptFacts.rowCount, 1);
+      assert.equal(receiptFacts.rows[0].output_asset_id, completed.previewAssetId);
+      assert.equal(receiptFacts.rows[0].preview_asset_id, completed.previewAssetId);
+      assert.equal(receiptFacts.rows[0].receipt.validation.fullDecodePassed, true);
+      assert.equal(receiptFacts.rows[0].provenance.contentType, "video/mp4");
+
+      const approval = await adapter.recordApproval(owner, {
+        workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+        decision: "approved", idempotencyKey: "receipt-approval-key"
+      });
+      const exported = await adapter.createExport(owner, {
+        workspaceId: workspace.id, revisionId: revision.id, renderTaskId: render.id,
+        approvalId: approval.id, profile: "vertical", idempotencyKey: "receipt-export-key"
+      });
+      assert.equal(exported.state, "succeeded");
+      const exportFacts = await adapter.pool.query("SELECT render_receipt_id FROM exports WHERE workspace_id = $1 AND id = $2", [workspace.id, exported.id]);
+      assert.equal(exportFacts.rows[0].render_receipt_id, receiptFacts.rows[0].id);
+    } finally {
+      await adapter.close();
+    }
   });
 });
 

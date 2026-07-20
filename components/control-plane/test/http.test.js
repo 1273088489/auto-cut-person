@@ -16,6 +16,7 @@ async function fixture(t) {
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "member", role: "member" });
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "viewer", role: "viewer" });
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "worker-service", role: "worker" });
+  controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "renderer-local", role: "worker" });
   controlPlane.addWorkspaceMember(OWNER, { workspaceId: workspace.id, userId: "service-admin", role: "admin" });
   const secondary = controlPlane.createWorkspace(OWNER, { name: "Secondary" });
 
@@ -26,6 +27,7 @@ async function fixture(t) {
     ["viewer-token", principal("viewer", [membership(workspace.id, "viewer")])],
     ["stale-owner-token", principal("viewer", [membership(workspace.id, "owner")])],
     ["worker-token", principal("worker-service", [membership(workspace.id, "worker")], "service")],
+    ["renderer-token", principal("renderer-local", [membership(workspace.id, "worker")], "service")],
     ["service-admin-token", principal("service-admin", [membership(workspace.id, "admin")], "service")],
     ["service-token", principal("service", [], "service")],
     ["outsider-token", principal("outsider", [])],
@@ -74,7 +76,7 @@ test("generation lease endpoints bind the trusted worker service identity and wo
     calls.push(["claim", input]);
     return {
       id: "task-generation", workspaceId: workspace.id, projectId: null, revisionId: "revision-1",
-      type: "generation", input: { prompt: "synthetic" }, timeoutSeconds: 120,
+      type: input.taskType, input: { prompt: "synthetic" }, timeoutSeconds: 120,
       createdAt: "2026-07-20T00:00:00.000Z", status: "in_progress",
       leaseOwner: "worker-service", leaseToken: "7", leaseExpiresAt: "2026-07-20T00:01:00.000Z"
     };
@@ -97,17 +99,23 @@ test("generation lease endpoints bind the trusted worker service identity and wo
     workerId: "worker-service", taskType: "generation", workerScope: true, leaseSeconds: 30
   }]);
 
+  const renderClaim = await jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/claim`, {
+    method: "POST", token: "renderer-token", body: { capability: "render", lease_seconds: 30 }
+  });
+  assert.equal(renderClaim.status, 200);
+  assert.equal(calls[1][1].taskType, "render");
+
   const renewed = await jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/task-generation/renew`, {
     method: "POST", token: "worker-token", body: { lease_token: "7", lease_seconds: 45 }
   });
   assert.equal(renewed.status, 200);
-  assert.equal(calls[1][1].workerId, "worker-service");
+  assert.equal(calls[2][1].workerId, "worker-service");
 
   const completed = await jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/task-generation/complete`, {
     method: "POST", token: "worker-token", body: { lease_token: "7", state: "succeeded", result: { asset_id: "asset-synthetic" } }
   });
   assert.equal(completed.status, 200);
-  assert.equal(calls[2][1].workerId, "worker-service");
+  assert.equal(calls[3][1].workerId, "worker-service");
 
   for (const denied of [
     jsonRequest(baseUrl, `/internal/v1/workspaces/${workspace.id}/task-leases/claim`, { method: "POST", token: "owner-token", body: { capability: "generation" } }),
