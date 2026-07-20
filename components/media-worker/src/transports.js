@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { request as httpRequest } from "node:http";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect as tlsConnect } from "node:tls";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -96,12 +96,12 @@ export class GatewayHttpTransport {
 }
 
 export class SafeHttpDownloader {
-  constructor({ resolver = dnsLookup, requestImpl = null, proxyUrl = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? null, httpRequestImpl = httpRequest, httpsRequestImpl = httpsRequest, tlsConnectImpl = tlsConnect, timeoutMs = 30_000, idleTimeoutMs = 10_000, maxRedirects = 3, maxBytes = 256 * 1024 * 1024, mediaValidator = validateMediaBytes } = {}) {
+  constructor({ resolver = dnsLookup, requestImpl = null, proxyUrl = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? null, httpRequestImpl = httpRequest, tunneledRequestImpl = httpRequest, tlsConnectImpl = tlsConnect, timeoutMs = 30_000, idleTimeoutMs = 10_000, maxRedirects = 3, maxBytes = 256 * 1024 * 1024, mediaValidator = validateMediaBytes } = {}) {
     this.resolver = resolver;
     this.requestImpl = requestImpl;
     this.proxyUrl = proxyUrl == null || proxyUrl === "" ? null : validateProxyUrl(proxyUrl);
     this.httpRequestImpl = httpRequestImpl;
-    this.httpsRequestImpl = httpsRequestImpl;
+    this.tunneledRequestImpl = tunneledRequestImpl;
     this.tlsConnectImpl = tlsConnectImpl;
     this.timeoutMs = boundedTimeout(timeoutMs);
     this.idleTimeoutMs = boundedTimeout(idleTimeoutMs);
@@ -133,7 +133,7 @@ export class SafeHttpDownloader {
       if (Number.isFinite(declaredLength) && declaredLength > maxBytes) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider output exceeds the configured size limit");
       const responseType = normalizeMime(response.headers["content-type"]);
       const type = responseType && responseType !== "application/octet-stream" ? responseType : normalizeMime(contentType || responseType);
-      const body = await readLimited(response, maxBytes, signal);
+      const body = await readLimited(response, maxBytes, signal, this.idleTimeoutMs);
       if (!body.length) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider output body is empty");
       if (Number.isFinite(declaredLength) && body.length !== declaredLength) {
         throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider output length does not match Content-Length");
@@ -161,13 +161,8 @@ export class SafeHttpDownloader {
       req.once("error", reject);
       const timer = setTimeout(() => req.destroy(Object.assign(new Error("download timeout"), { name: "TimeoutError" })), this.timeoutMs);
       timer.unref?.();
-      let idleTimer = setTimeout(() => req.destroy(Object.assign(new Error("download idle timeout"), { name: "TimeoutError" })), this.idleTimeoutMs);
-      idleTimer.unref?.();
-      req.once("response", (response) => {
-        response.on("data", () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => req.destroy(Object.assign(new Error("download idle timeout"), { name: "TimeoutError" })), this.idleTimeoutMs); idleTimer.unref?.(); });
-      });
       const abort = () => req.destroy(Object.assign(new Error("download aborted"), { name: "AbortError" }));
-      req.once("close", () => { clearTimeout(timer); clearTimeout(idleTimer); signal?.removeEventListener("abort", abort); });
+      req.once("close", () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); });
       signal?.addEventListener("abort", abort, { once: true });
       req.end();
     });
@@ -221,29 +216,25 @@ export class SafeHttpDownloader {
         tlsSocket = this.tlsConnectImpl({ socket, servername: url.hostname });
         tlsSocket.once("error", fail);
         tlsSocket.once("secureConnect", () => {
-          request = this.httpsRequestImpl({
-            protocol: "https:",
+          const tunnelAgent = new HttpAgent({ keepAlive: false, maxSockets: 1 });
+          tunnelAgent.createConnection = () => tlsSocket;
+          request = this.tunneledRequestImpl({
+            protocol: "http:",
             hostname: url.hostname,
             port: targetPort,
             path: `${url.pathname}${url.search}`,
             method: "GET",
-            headers: { Accept: "video/*,image/*,application/octet-stream" },
-            agent: false,
-            createConnection: () => tlsSocket
+            headers: {
+              Accept: "video/*,image/*,application/octet-stream",
+              Host: authority
+            },
+            agent: tunnelAgent
           }, (response) => {
             if (settled) return;
             settled = true;
             responseBody = response;
-            let idleTimer = setTimeout(() => responseBody.destroy(Object.assign(new Error("download idle timeout"), { name: "TimeoutError" })), this.idleTimeoutMs);
-            idleTimer.unref?.();
-            responseBody.on("data", () => {
-              clearTimeout(idleTimer);
-              idleTimer = setTimeout(() => responseBody.destroy(Object.assign(new Error("download idle timeout"), { name: "TimeoutError" })), this.idleTimeoutMs);
-              idleTimer.unref?.();
-            });
             responseBody.once("close", () => {
               clearTimeout(timer);
-              clearTimeout(idleTimer);
               signal?.removeEventListener("abort", abort);
             });
             resolve(responseBody);
@@ -327,10 +318,36 @@ async function resolvePublicAddress(hostname, resolver) {
   if (!address || addresses.some((item) => !isPublicAddress(item))) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result host resolved to a non-public address");
   return address;
 }
-async function readLimited(response, maxBytes, signal) {
+async function readLimited(response, maxBytes, signal, idleTimeoutMs) {
   const chunks = []; let total = 0;
-  for await (const chunk of response) { if (signal?.aborted) { response.destroy?.(); throw Object.assign(new Error("aborted"), { name: "AbortError" }); } total += chunk.length; if (total > maxBytes) { response.destroy?.(); throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider output exceeds the configured size limit"); } chunks.push(chunk); }
+  const iterator = response[Symbol.asyncIterator]();
+  for (;;) {
+    const { done, value: chunk } = await nextChunk(iterator, response, idleTimeoutMs);
+    if (done) break;
+    if (signal?.aborted) { response.destroy?.(); throw Object.assign(new Error("aborted"), { name: "AbortError" }); }
+    total += chunk.length;
+    if (total > maxBytes) { response.destroy?.(); throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider output exceeds the configured size limit"); }
+    chunks.push(chunk);
+  }
   return Buffer.concat(chunks);
+}
+async function nextChunk(iterator, response, idleTimeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      iterator.next(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = Object.assign(new Error("download idle timeout"), { name: "TimeoutError" });
+          response.destroy?.(error);
+          reject(error);
+        }, idleTimeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 function validateMediaBytes(body, mime) {
   const valid = mime?.startsWith("video/")
@@ -397,12 +414,24 @@ function receiptJobId(key) { return typeof key === "string" && key.startsWith("p
 function runMediaTool(command, args, body, signal) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
-    const output = []; const errors = []; let size = 0;
+    const output = []; const errors = []; let size = 0; let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+    const succeed = (value) => { if (!settled) { settled = true; resolve(value); } };
     const abort = () => child.kill("SIGKILL"); signal?.addEventListener("abort", abort, { once: true });
     child.stdout.on("data", (chunk) => { size += chunk.length; if (size > 1024 * 1024) child.kill("SIGKILL"); else output.push(chunk); });
     child.stderr.on("data", (chunk) => { if (Buffer.concat(errors).length < 4096) errors.push(chunk); });
-    child.once("error", () => reject(new WorkerError("DEPENDENCY_UNAVAILABLE", "Media validation tool is unavailable", { retryable: true })));
-    child.once("close", (code) => { signal?.removeEventListener("abort", abort); if (signal?.aborted) reject(Object.assign(new Error("media validation aborted"), { name: "AbortError" })); else if (code !== 0) reject(new WorkerError("OUTPUT_VALIDATION_FAILED", "Media decode validation failed")); else resolve(Buffer.concat(output).toString("utf8")); });
+    child.stdin.once("error", (error) => {
+      if (error?.code === "EPIPE") return;
+      child.kill("SIGKILL");
+      fail(new WorkerError("DEPENDENCY_UNAVAILABLE", "Media validation input failed", { retryable: true }));
+    });
+    child.once("error", () => fail(new WorkerError("DEPENDENCY_UNAVAILABLE", "Media validation tool is unavailable", { retryable: true })));
+    child.once("close", (code) => {
+      signal?.removeEventListener("abort", abort);
+      if (signal?.aborted) fail(Object.assign(new Error("media validation aborted"), { name: "AbortError" }));
+      else if (code !== 0) fail(new WorkerError("OUTPUT_VALIDATION_FAILED", "Media decode validation failed"));
+      else succeed(Buffer.concat(output).toString("utf8"));
+    });
     child.stdin.end(body);
   });
 }

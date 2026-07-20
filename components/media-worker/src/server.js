@@ -5,9 +5,14 @@ import { Pool } from "pg";
 import { DurableWorkerStore } from "./durable-store.js";
 import { createHealthService } from "./health.js";
 import { RedisQueueSignals } from "./redis-signals.js";
+import { createProductionRuntime } from "./composition.js";
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await runStandalone();
+  await runStandalone({
+    runtimeFactory: process.env.WORKER_RUNTIME_MODE === "production"
+      ? ({ store }) => createProductionRuntime({ environment: process.env, store })
+      : null
+  });
 }
 
 export async function runStandalone({
@@ -83,7 +88,8 @@ export async function runStandalone({
   if (installSignals) {
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
-    process.send?.({ type: "ready", address: service.address(), ready: false });
+    const status = selectedRuntime.status();
+    process.send?.({ type: "ready", address: service.address(), ready: status.accepting === true && status.running === true && !status.lastError });
   }
   return { started: true, address: service.address(), runtime: selectedRuntime, stop };
 }

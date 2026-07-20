@@ -1,3 +1,5 @@
+FROM renderer_toolchain AS renderer-toolchain
+
 FROM node:20-bookworm-slim
 
 ENV NODE_ENV=production \
@@ -12,6 +14,7 @@ COPY --chown=node:node components/media-worker/src ./src
 COPY --chown=node:node components/media-worker/migrations ./migrations
 COPY --chown=node:node components/contracts/security/v1/sanitizer.mjs /app/components/contracts/security/v1/sanitizer.mjs
 COPY --chown=node:node components/contracts/security/v1/sanitizer-policy.json /app/components/contracts/security/v1/sanitizer-policy.json
+COPY --from=renderer-toolchain --chown=node:node /opt/renderer/.tools/ffmpeg /opt/media-tools/ffmpeg
 
 USER node
 

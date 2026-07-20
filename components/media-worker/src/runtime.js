@@ -168,14 +168,12 @@ export class DurableMediaRuntime {
       controlPlaneTasks,
       worker,
       workerId,
+      dependencyReady: providerReady,
       ...taskRuntime
     });
   }
 
   start() {
-    let ready = false;
-    try { ready = this.providerReady() === true; } catch {}
-    if (!ready) return Promise.resolve();
     const queue = this.runtime.start();
     const tasks = this.tasks.start();
     return Promise.all([queue, tasks]);
