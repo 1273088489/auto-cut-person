@@ -138,3 +138,15 @@
 - `next_owner`：用户先按 `docs/tasks/next-wave/NXT-013-manual-test.md`
   做本地 synthetic 手工验证；完整 UI 媒体旅程和真实 Provider smoke 仍需
   单独授权、补测和审阅。
+
+### 2026-07-20 本地浏览器端口修正
+
+- Docker Engine 29.6.2 在容器只连接 `internal: true` 网络时保留了
+  `HostConfig.PortBindings`，但运行时 `NetworkSettings.Ports` 为 `null`；宿主
+  无法访问 Web 和对象网关，而容器内 `/readyz`、TLS `/healthz` 均为 200。
+- 新增仅供本地手工测试的 `components/infra/compose.manual.yaml`，只允许 Web
+  和对象网关加入额外的 `manual-host-access` bridge。数据库、Control Plane、
+  Worker、Renderer、New API 和 synthetic Provider 继续只在内部网络中。
+- Infra static analyzer 增加 manual override policy：额外网络只能包含上述两个
+  服务，所有发布端口仍必须绑定 `127.0.0.1`。隔离静态验证通过；实际测试 project
+  的宿主 `WEB_PORT` `/readyz` 和 `OBJECT_GATEWAY_PORT` `/healthz` 均返回 200。

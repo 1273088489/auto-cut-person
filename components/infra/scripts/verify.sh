@@ -56,6 +56,9 @@ trap cleanup_static EXIT HUP INT TERM
 docker compose --env-file "$env_file" -f "$compose_file" \
   --profile gateway --profile application --profile synthetic config --format json > "$rendered_compose"
 python3 "$component_dir/scripts/check-compose.py" < "$rendered_compose"
+docker compose --env-file "$env_file" -f "$compose_file" -f "$component_dir/compose.manual.yaml" \
+  --profile gateway --profile application --profile synthetic config --format json > "$rendered_compose"
+python3 "$component_dir/scripts/check-compose.py" --manual < "$rendered_compose"
 rm -f "$rendered_compose"
 trap - EXIT HUP INT TERM
 
