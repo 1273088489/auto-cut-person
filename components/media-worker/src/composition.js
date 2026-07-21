@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { AgnesVideoProvider } from "./agnes-video-provider.js";
+import { DeepSeekProvider } from "./deepseek-provider.js";
+import { ProviderRegistry } from "./provider-registry.js";
 import { HttpControlPlaneTaskLeasePort } from "./control-plane-http.js";
 import { DurableWebhookInbox } from "./durable-store.js";
 import { DurableMediaRuntime } from "./runtime.js";
@@ -24,6 +26,11 @@ export async function createProductionRuntime({ environment = process.env, store
     allowInsecureHttp: boolean(environment.ALLOW_INTERNAL_HTTP)
   });
   const provider = construct(factories.provider, AgnesVideoProvider, { transport: gateway, webhookSecret });
+  const deepseekProvider = construct(factories.deepseekProvider, DeepSeekProvider, { transport: gateway });
+  const providerRegistry = construct(factories.providerRegistry, ProviderRegistry, { providers: [
+    { provider: "agnes", models: ["agnes-video-v2.0"], kinds: ["video"], adapter: provider },
+    { provider: "deepseek", models: ["deepseek-v4-flash"], kinds: ["llm"], adapter: deepseekProvider }
+  ] });
   const ffmpegPath = environment.FFMPEG_PATH ?? "/opt/media-tools/ffmpeg/btbn-n8.1.2-22-g94138f6973-20260717-linux-x64-gpl/bin/ffmpeg";
   const ffprobePath = environment.FFPROBE_PATH ?? "/opt/media-tools/ffmpeg/btbn-n8.1.2-22-g94138f6973-20260717-linux-x64-gpl/bin/ffprobe";
   const mediaValidator = construct(factories.mediaValidator, FfmpegMediaValidator, {
@@ -60,6 +67,7 @@ export async function createProductionRuntime({ environment = process.env, store
   });
   const worker = construct(factories.worker, MediaWorker, {
     provider,
+    providerRegistry,
     providerId: "agnes",
     jobs: store,
     queue: store,

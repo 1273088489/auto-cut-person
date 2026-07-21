@@ -573,14 +573,26 @@ class GatewayApplication:
         return GatewayResponse(200, {"model": model, "response_format": "url", "images": normalized})
 
     def _prepare_video_request(self, payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+        if set(payload) - {"model", "prompt", "num_frames", "frame_rate", "image", "extra_body", "metadata"}:
+            raise ContractError("video request contains unsupported fields")
         model = _required_string(payload, "model")
         provider_model = upstream_model(model, "video")
         prompt = _required_string(payload, "prompt")
+        image = payload.get("image")
+        extra_body = payload.get("extra_body", {})
+        metadata = payload.get("metadata", {})
+        if type(extra_body) is not dict or type(metadata) is not dict:
+            raise ContractError("video request contains invalid object fields")
+        if image is not None and extra_body.get("image") != image:
+            raise ContractError("video image fields do not match")
+        if set(extra_body) - {"image"} or set(metadata) - {"seconds", "size"}:
+            raise ContractError("video request contains unsupported provider fields")
         request_body = build_video_request(
             prompt,
             model=provider_model,
-            image_url=payload.get("image_url"),
-            duration=payload.get("duration"),
+            image=image,
+            num_frames=payload.get("num_frames"),
+            frame_rate=payload.get("frame_rate"),
         )
         return model, request_body
 

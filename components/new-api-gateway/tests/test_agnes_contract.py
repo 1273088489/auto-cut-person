@@ -62,11 +62,11 @@ class AgnesContractTests(unittest.TestCase):
         self.assertEqual(
             upstream_model("agnes-image-2.0-flash", "image"), "Agnes-Image-2.0-Flash"
         )
-        self.assertEqual(upstream_model("agnes-video-v2", "video"), "Agnes-Video-V2.0")
+        self.assertEqual(upstream_model("agnes-video-v2.0", "video"), "Agnes-Video-V2.0")
         with self.assertRaises(ContractError):
-            upstream_model("agnes-video-v2.0", "video")
+            upstream_model("agnes-video-v2", "video")
         with self.assertRaises(ContractError):
-            upstream_model("agnes-video-v2", "image")
+            upstream_model("agnes-video-v2.0", "image")
 
     def test_video_submission_and_polling_mapping(self):
         ids = parse_video_submission(fixture("video.submit.response.json"))
@@ -87,6 +87,14 @@ class AgnesContractTests(unittest.TestCase):
                 "result_url": "https://provider.invalid/fixtures/video-001.mp4",
             },
         )
+
+    def test_completed_video_uses_metadata_url_and_projects_actual_size_seconds(self):
+        completed = normalize_video_status({
+            "video_id": "fixture-video", "status": "completed",
+            "metadata": {"url": "https://provider.invalid/video.mp4", "size": {"width": 1080, "height": 1920}, "seconds": 5}
+        })
+        self.assertEqual(completed["result_url"], "https://provider.invalid/video.mp4")
+        self.assertEqual(completed["metadata"], {"width": 1080, "height": 1920, "duration_seconds": 5})
         failed = normalize_video_status(fixture("video.poll.failed.json"))
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["error"]["code"], "PROVIDER_TIMEOUT")

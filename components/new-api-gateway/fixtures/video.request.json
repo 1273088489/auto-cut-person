@@ -1,6 +1,9 @@
 {
-  "model": "agnes-video-v2",
+  "model": "agnes-video-v2.0",
   "prompt": "A synthetic vertical storefront promotion",
-  "image_url": "https://provider.invalid/fixtures/source-001.png",
-  "duration": 5
+  "image": "https://provider.invalid/fixtures/source-001.png",
+  "num_frames": 120,
+  "frame_rate": 24,
+  "extra_body": { "image": "https://provider.invalid/fixtures/source-001.png" },
+  "metadata": { "seconds": 5, "size": { "width": 1080, "height": 1920 } }
 }

@@ -48,6 +48,8 @@ test("production composition reads distinct secret files and wires the durable r
     factories: {
       gateway: factory("gateway", {}),
       provider: factory("provider", {}),
+      deepseekProvider: factory("deepseekProvider", {}),
+      providerRegistry: factory("providerRegistry", {}),
       mediaValidator: factory("mediaValidator", { validate() {} }),
       downloader: factory("downloader", {}),
       s3Client: factory("s3Client", {}),
@@ -283,7 +285,7 @@ test("Control Plane lease port is renewed and only its current fence advances ta
         leaseToken: "2",
         createdAt: new Date().toISOString(),
         timeoutSeconds: 60,
-        input: { provider: "agnes", model: "agnes-video-v2", kind: "video", prompt: "fixture" }
+        input: { provider: "agnes", model: "agnes-video-v2.0", kind: "video", prompt: "fixture" }
       };
     },
     async renewTaskLease(input) {
@@ -421,7 +423,7 @@ test("Control Plane active observation aborts promptly on shutdown or stale rene
     id: "task-generation-active", type: "generation", workspaceId: "workspace-active",
     leaseOwner: workerId, leaseToken: "3", createdAt: new Date().toISOString(),
     timeoutSeconds: 60,
-    input: { provider: "agnes", model: "agnes-video-v2", kind: "video", prompt: "fixture" }
+    input: { provider: "agnes", model: "agnes-video-v2.0", kind: "video", prompt: "fixture" }
   });
   const worker = {
     async submit() { return { job_id: "execution-active" }; },

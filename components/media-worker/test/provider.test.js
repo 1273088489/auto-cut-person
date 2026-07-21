@@ -20,7 +20,7 @@ test("Agnes stores both IDs and polls status/result with video_id", async () => 
     request_id: "request-fixture-001",
     idempotency_key: "idempotency-fixture-001",
     kind: "video",
-    model: "agnes-video-v2",
+    model: "agnes-video-v2.0",
     prompt: "Synthetic prompt",
     duration_seconds: 5,
     aspect_ratio: "9:16"

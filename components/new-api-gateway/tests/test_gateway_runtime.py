@@ -153,7 +153,7 @@ class GatewayRuntimeTests(unittest.TestCase):
             "POST", "/internal/v1/videos", self.headers, self._body(request)
         )
         self.assertEqual(first.status, 202)
-        self.assertEqual(first.body["model"], "agnes-video-v2")
+        self.assertEqual(first.body["model"], "agnes-video-v2.0")
         self.assertEqual(first.body["task_id"], "task-fixture-001")
         self.assertEqual(replay.body, first.body)
         self.assertEqual(replay.headers["Idempotent-Replay"], "true")

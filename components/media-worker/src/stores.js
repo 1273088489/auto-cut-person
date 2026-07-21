@@ -199,6 +199,18 @@ export class InMemoryJobStore {
     });
   }
 
+  completeStructuredResult(jobId, token, changes, { now = this.clock() } = {}) {
+    const current = this.jobs.get(jobId);
+    if (!current || current.resultLeaseToken !== token || current.resultLeasedUntil <= now) {
+      return { updated: false, job: current ? clone(current) : null };
+    }
+    if (!changes?.result || typeof changes.result !== "object" || Array.isArray(changes.result)) throw new TypeError("structured result is required");
+    return this.compareAndSet(jobId, {
+      expectedStates: ["in_progress"], expectedVersion: current.version,
+      changes: { state: "succeeded", completed_at: changes.completed_at, result: clone(changes.result), resultLeaseToken: null, resultLeasedUntil: null }
+    });
+  }
+
   releaseResult(jobId, token) {
     const current = this.jobs.get(jobId);
     if (!current || current.resultLeaseToken !== token) return false;

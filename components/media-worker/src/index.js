@@ -1,4 +1,6 @@
 export { AgnesVideoProvider } from "./agnes-video-provider.js";
+export { DeepSeekProvider } from "./deepseek-provider.js";
+export { ProviderRegistry } from "./provider-registry.js";
 export { exponentialBackoff } from "./backoff.js";
 export { WorkerError, classifyFailure } from "./errors.js";
 export { FixtureAgnesTransport, FixtureDownloader } from "./local-mocks.js";
