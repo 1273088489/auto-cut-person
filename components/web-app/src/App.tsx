@@ -70,7 +70,8 @@ const emptyWorkspace: WorkspaceData = {
   preview: null,
   approval: null,
   exports: [],
-  hasActiveTasks: false
+  hasActiveTasks: false,
+  generationTasks: []
 };
 
 type SyncState = "synced" | "saving" | "offline" | "error";
@@ -134,14 +135,18 @@ function ProjectForm({ onCreate }: { onCreate: (input: ProjectInput) => Promise<
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const nameId = useId();
-  const categoryId = useId();
-  const offerId = useId();
+  const industryId = useId();
+  const purposeId = useId();
+  const descriptionId = useId();
+  const messageId = useId();
   const audienceId = useId();
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const input = Object.fromEntries(form) as unknown as ProjectInput;
+    const industry = String(form.get("industry"));
+    const purpose = String(form.get("purpose"));
+    const input: ProjectInput = { name: String(form.get("name")), description: String(form.get("description")), brief: { industry: { value: industry, ...(industry === "custom" ? { customLabel: String(form.get("industryCustom")) } : {}) }, creativePurpose: { value: purpose, ...(purpose === "custom" ? { customLabel: String(form.get("purposeCustom")) } : {}) }, targetAudience: String(form.get("audience")), primaryMessage: String(form.get("primaryMessage")) } };
     setSubmitting(true);
     setError("");
     try {
@@ -166,16 +171,30 @@ function ProjectForm({ onCreate }: { onCreate: (input: ProjectInput) => Promise<
           <input id={nameId} name="name" required maxLength={80} placeholder="例如：巷口牛肉面 · 午市套餐" />
         </div>
         <div className="field">
-          <label htmlFor={categoryId}>经营品类</label>
-          <input id={categoryId} name="category" required maxLength={60} placeholder="例如：餐饮门店" />
+          <label htmlFor={industryId}>行业分类</label>
+          <select id={industryId} name="industry" required defaultValue=""><option value="" disabled>请选择行业</option><option value="餐饮">餐饮</option><option value="零售">零售</option><option value="生活服务">生活服务</option><option value="教育">教育</option><option value="custom">自定义</option></select>
+        </div>
+        <div className="field">
+          <label htmlFor={purposeId}>创作目的</label>
+          <select id={purposeId} name="purpose" required defaultValue=""><option value="" disabled>请选择目的</option><option value="到店引流">到店引流</option><option value="新品推广">新品推广</option><option value="品牌认知">品牌认知</option><option value="活动转化">活动转化</option><option value="custom">自定义</option></select>
         </div>
         <div className="field">
           <label htmlFor={audienceId}>主要顾客</label>
           <input id={audienceId} name="audience" required maxLength={100} placeholder="例如：周边写字楼上班族" />
         </div>
         <div className="field field-wide">
-          <label htmlFor={offerId}>本次主推信息</label>
-          <textarea id={offerId} name="offer" required maxLength={240} rows={3} placeholder="例如：工作日双人套餐立减 12 元" />
+          <label htmlFor={descriptionId}>项目描述</label>
+          <textarea id={descriptionId} name="description" required maxLength={2000} rows={3} placeholder="说明产品、服务与这次推广背景" />
+        </div>
+        <div className="field">
+          <label>自定义行业<input name="industryCustom" maxLength={100} placeholder="选择自定义时必填" /></label>
+        </div>
+        <div className="field">
+          <label>自定义目的<input name="purposeCustom" maxLength={100} placeholder="选择自定义时必填" /></label>
+        </div>
+        <div className="field field-wide">
+          <label htmlFor={messageId}>本次主推信息</label>
+          <textarea id={messageId} name="primaryMessage" required maxLength={1000} rows={3} placeholder="例如：工作日双人套餐立减 12 元" />
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
         <button className="button primary field-wide" type="submit" disabled={submitting}>
@@ -221,7 +240,19 @@ function SectionHeading({ eyebrow, title, description, action }: {
   );
 }
 
-function ProjectView({ data, onNavigate }: { data: WorkspaceData; onNavigate: (view: ViewId) => void }) {
+function ProjectView({ data, onNavigate, onUpdate, onOptimize }: { data: WorkspaceData; onNavigate: (view: ViewId) => void; onUpdate: (input: Omit<ProjectInput, "name">) => Promise<void>; onOptimize: () => Promise<void> }) {
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [dismissedSuggestion, setDismissedSuggestion] = useState<string | null>(null);
+  const [draft, setDraft] = useState(data.project!.description ?? "");
+  const [draftBrief, setDraftBrief] = useState(data.project!.brief);
+  const suggestionTask = data.generationTasks.find((task) => task.operation === "description_suggestion" && task.state === "succeeded");
+  const suggestion = suggestionTask?.id === dismissedSuggestion ? undefined : suggestionTask?.suggestion;
+  const brief = data.project!.brief;
+  useEffect(() => { if (!editing) { setDraft(data.project!.description ?? ""); setDraftBrief(data.project!.brief); } }, [data.project, editing]);
+  async function act(action: () => Promise<void>) { setBusy(true); setError(""); try { await action(); } catch (reason) { setError(reason instanceof Error ? reason.message : "操作未完成，请重试"); } finally { setBusy(false); } }
+  async function save(description = draft, nextBrief = draftBrief) { if (!nextBrief) return; await act(async () => { await onUpdate({ description, brief: nextBrief }); setEditing(false); }); }
   const completed = [
     data.assets.length > 0,
     data.scenes.length > 0,
@@ -232,14 +263,26 @@ function ProjectView({ data, onNavigate }: { data: WorkspaceData; onNavigate: (v
 
   return (
     <div className="view">
-      <SectionHeading eyebrow="当前项目" title={data.project!.name} description={`${data.project!.category ?? "商家项目"} · 创建于 ${formatDate(data.project!.createdAt)}`} />
+      <SectionHeading eyebrow="当前项目" title={data.project!.name} description={`${brief?.industry.customLabel ?? brief?.industry.value ?? "商家项目"} · 创建于 ${formatDate(data.project!.createdAt)}`} action={<div className="heading-actions"><button className="button secondary" type="button" onClick={() => setEditing((value) => !value)}>编辑资料</button><button className="button primary" type="button" disabled={busy} onClick={() => void act(onOptimize)}><Sparkles aria-hidden="true" />AI 优化描述</button></div>} />
       <div className="project-overview">
         <section className="project-brief" aria-labelledby="brief-title">
           <h2 id="brief-title">推广资料</h2>
           <dl>
-            <div><dt>项目描述</dt><dd>{data.project!.description || data.project!.offer || "尚未填写项目描述"}</dd></div>
-            {data.project!.audience && <div><dt>主要顾客</dt><dd>{data.project!.audience}</dd></div>}
+            <div><dt>项目描述</dt><dd>{data.project!.description || "尚未填写项目描述"}</dd></div>
+            {brief && <><div><dt>创作目的</dt><dd>{brief.creativePurpose.customLabel ?? brief.creativePurpose.value}</dd></div><div><dt>主要顾客</dt><dd>{brief.targetAudience}</dd></div><div><dt>主推信息</dt><dd>{brief.primaryMessage}</dd></div></>}
           </dl>
+          {editing && draftBrief && <form className="project-edit" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+            <label>项目描述<textarea value={draft} required maxLength={2000} rows={4} onChange={(event) => setDraft(event.target.value)} /></label>
+            <label>行业分类<select value={draftBrief.industry.value} onChange={(event) => setDraftBrief((current) => current ? { ...current, industry: { value: event.target.value, ...(event.target.value === "custom" ? { customLabel: current.industry.customLabel ?? "" } : {}) } } : current)}><option value="餐饮">餐饮</option><option value="零售">零售</option><option value="生活服务">生活服务</option><option value="教育">教育</option><option value="custom">自定义</option></select></label>
+            {draftBrief.industry.value === "custom" && <label>自定义行业<input required value={draftBrief.industry.customLabel ?? ""} maxLength={100} onChange={(event) => setDraftBrief((current) => current ? { ...current, industry: { value: "custom", customLabel: event.target.value } } : current)} /></label>}
+            <label>创作目的<select value={draftBrief.creativePurpose.value} onChange={(event) => setDraftBrief((current) => current ? { ...current, creativePurpose: { value: event.target.value, ...(event.target.value === "custom" ? { customLabel: current.creativePurpose.customLabel ?? "" } : {}) } } : current)}><option value="到店引流">到店引流</option><option value="新品推广">新品推广</option><option value="品牌认知">品牌认知</option><option value="活动转化">活动转化</option><option value="custom">自定义</option></select></label>
+            {draftBrief.creativePurpose.value === "custom" && <label>自定义目的<input required value={draftBrief.creativePurpose.customLabel ?? ""} maxLength={100} onChange={(event) => setDraftBrief((current) => current ? { ...current, creativePurpose: { value: "custom", customLabel: event.target.value } } : current)} /></label>}
+            <label>主要顾客<input required value={draftBrief.targetAudience} maxLength={1000} onChange={(event) => setDraftBrief((current) => current ? { ...current, targetAudience: event.target.value } : current)} /></label>
+            <label>本次主推信息<textarea required value={draftBrief.primaryMessage} maxLength={1000} rows={3} onChange={(event) => setDraftBrief((current) => current ? { ...current, primaryMessage: event.target.value } : current)} /></label>
+            <div><button className="button primary" type="submit" disabled={busy}><Save aria-hidden="true" />保存项目资料</button><button className="button secondary" type="button" onClick={() => { setEditing(false); setDraft(data.project!.description ?? ""); setDraftBrief(data.project!.brief); }}>取消</button></div>
+          </form>}
+          {suggestion && <section className="suggestion-preview" aria-labelledby="suggestion-title"><h3 id="suggestion-title">AI 建议稿</h3><p><strong>原文</strong>{suggestion.baseDescription}</p><p><strong>建议</strong>{suggestion.suggestedDescription}</p><div><button className="button primary" type="button" disabled={busy} onClick={() => void save(suggestion.suggestedDescription)}>确认应用</button><button className="button secondary" type="button" onClick={() => setDismissedSuggestion(suggestionTask?.id ?? null)}>取消</button></div></section>}
+          {error && <p className="form-error" role="alert">{error}</p>}
         </section>
         <section className="progress-summary" aria-labelledby="progress-title">
           <div className="summary-top">
@@ -327,11 +370,15 @@ function AssetsView({ assets, onUpload }: { assets: Asset[]; onUpload: (files: F
   );
 }
 
-function StoryboardView({ scenes, onSave, onGenerate }: { scenes: StoryboardScene[]; onSave: (scenes: StoryboardScene[]) => Promise<void>; onGenerate?: () => Promise<void> }) {
+function StoryboardView({ scenes, generationTasks, onSave, onGenerate }: { scenes: StoryboardScene[]; generationTasks: WorkspaceData["generationTasks"]; onSave: (scenes: StoryboardScene[]) => Promise<void>; onGenerate: () => Promise<void> }) {
   const [draft, setDraft] = useState(scenes);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
+  const [generating, setGenerating] = useState(false);
+  const storyboardTask = generationTasks.find((task) => task.operation === "storyboard_generation");
+
+  useEffect(() => { if (!saving) setDraft(scenes); }, [scenes, saving]);
 
   function update(id: string, field: "visual" | "narration", value: string) {
     setSaved(false);
@@ -351,6 +398,7 @@ function StoryboardView({ scenes, onSave, onGenerate }: { scenes: StoryboardScen
       setSaving(false);
     }
   }
+  async function generate() { setGenerating(true); setError(""); try { await onGenerate(); } catch (reason) { setError(reason instanceof Error ? reason.message : "分镜生成未能启动，请重试"); } finally { setGenerating(false); } }
 
   return (
     <div className="view">
@@ -360,10 +408,10 @@ function StoryboardView({ scenes, onSave, onGenerate }: { scenes: StoryboardScen
           {saving ? "正在保存…" : "保存修改"}
         </button>
       } />
-      <p className="live-message" role="status">{saved ? "脚本与分镜已保存" : ""}</p>
+      <p className="live-message" role="status">{saved ? "脚本与分镜已保存" : storyboardTask ? `分镜任务${statusLabel(storyboardTask.state)}：${storyboardTask.detail}` : ""}</p>
       {error && <p className="form-error" role="alert">{error}</p>}
       {draft.length === 0 ? (
-        <EmptyBlock icon={Clapperboard} title="还没有分镜" description="提交生成任务后，这里会显示可审核的脚本与镜头安排。" action={onGenerate && <button className="button primary" type="button" onClick={() => void onGenerate()}><Sparkles aria-hidden="true" />生成脚本与分镜</button>} />
+        <EmptyBlock icon={Clapperboard} title={storyboardTask?.state === "failed" || storyboardTask?.state === "expired" ? "分镜生成未完成" : "还没有分镜"} description={storyboardTask?.detail ?? "提交生成任务后，这里会显示可审核的脚本与镜头安排。"} action={<button className="button primary" type="button" disabled={generating || storyboardTask?.state === "queued" || storyboardTask?.state === "in_progress"} onClick={() => void generate()}>{generating ? <LoaderCircle className="spin" aria-hidden="true" /> : <Sparkles aria-hidden="true" />}{storyboardTask?.state === "failed" || storyboardTask?.state === "expired" ? "重新生成" : "生成脚本与分镜"}</button>} />
       ) : (
         <ol className="scene-list">
           {draft.map((scene, index) => (
@@ -392,6 +440,7 @@ function CandidatesView({ candidates, selectedId, onSelect, onNavigate }: {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  useEffect(() => { if (!saving) setValue(selectedId ?? ""); }, [selectedId, saving]);
 
   async function confirm() {
     if (!value) return;
@@ -421,7 +470,7 @@ function CandidatesView({ candidates, selectedId, onSelect, onNavigate }: {
               <label className={`candidate-card ${value === candidate.id ? "selected" : ""}`} key={candidate.id}>
                 <input type="radio" name="candidate" value={candidate.id} checked={value === candidate.id} onChange={() => { setValue(candidate.id); setMessage(""); }} />
                 <span className="candidate-visual" aria-hidden="true"><b>0{index + 1}</b><Film /></span>
-                <span className="candidate-copy"><strong>{candidate.name}</strong><small>{candidate.duration} · {candidate.mood}</small><span>{candidate.summary}</span></span>
+                <span className="candidate-copy"><strong>{candidate.name}</strong><small>{[candidate.duration, candidate.mood].filter(Boolean).join(" · ")}</small><span>{candidate.summary}</span></span>
                 <span className="radio-mark" aria-hidden="true">{value === candidate.id && <Check />}</span>
               </label>
             ))}
@@ -757,6 +806,9 @@ export function App({ api }: AppProps) {
   }
 
   async function createProject(input: ProjectInput) {
+    if ((input.brief.industry.value === "custom" && !input.brief.industry.customLabel) || (input.brief.creativePurpose.value === "custom" && !input.brief.creativePurpose.customLabel)) {
+      throw new Error("选择自定义行业或创作目的时，请填写对应名称");
+    }
     await mutate(async () => {
       const project = await api.createProject(input);
       focusAfterNavigationRef.current = true;
@@ -787,6 +839,8 @@ export function App({ api }: AppProps) {
         throw uploadError;
       }
       setData(await api.refreshWorkspace());
+      focusAfterNavigationRef.current = true;
+      setActiveView("storyboard");
     });
   }
 
@@ -815,6 +869,7 @@ export function App({ api }: AppProps) {
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">跳到主要内容</a>
+      <p className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">{syncState === "saving" ? "正在同步" : syncState === "offline" ? "离线，尚未同步" : syncState === "error" ? "同步失败" : "已同步"}</p>
       <aside ref={sidebarRef} className={menuOpen ? "sidebar open" : "sidebar"} aria-label="工作流导航">
         <div className="brand"><span>片</span><strong>片场</strong></div>
         <div className="sidebar-project"><small>当前项目</small><strong>{data.project?.name}</strong></div>
@@ -836,9 +891,9 @@ export function App({ api }: AppProps) {
           <button className="user-button" type="button" aria-label="账号菜单"><span className="avatar" aria-hidden="true">林</span><span>林店长</span></button>
         </header>
         <main id="main-content" className="content" tabIndex={-1} ref={mainRef} aria-label="当前工作步骤">
-          {activeView === "project" && <ProjectView data={data} onNavigate={navigate} />}
+          {activeView === "project" && <ProjectView data={data} onNavigate={navigate} onUpdate={(input) => mutate(async () => { await api.updateProject(input); setData(await api.refreshWorkspace()); })} onOptimize={() => mutate(async () => { await api.startDescriptionSuggestion(); setData(await api.refreshWorkspace()); })} />}
           {activeView === "assets" && <AssetsView assets={data.assets} onUpload={uploadAssets} />}
-          {activeView === "storyboard" && <StoryboardView scenes={data.scenes} onSave={(scenes) => mutate(async () => { await api.saveStoryboard(scenes); setData(await api.refreshWorkspace()); })} onGenerate={api.startGeneration ? () => mutate(async () => { const render = await api.startGeneration!(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); }) : undefined} />}
+          {activeView === "storyboard" && <StoryboardView scenes={data.scenes} generationTasks={data.generationTasks} onSave={(scenes) => mutate(async () => { await api.saveStoryboard(scenes); setData(await api.refreshWorkspace()); })} onGenerate={() => mutate(async () => { await api.startStoryboardGeneration(); setData(await api.refreshWorkspace()); })} />}
           {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData(await api.refreshWorkspace()); })} onNavigate={navigate} />}
           {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={(id) => mutate(async () => { const render = await api.startRender(id); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onRetry={() => mutate(async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onNavigate={navigate} />}
           {activeView === "preview" && <PreviewView render={data.render} preview={data.preview} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} onReview={(decision) => mutate(async () => { const approval = await api.recordApproval(decision); setData((current) => ({ ...current, approval })); })} onNavigate={navigate} />}

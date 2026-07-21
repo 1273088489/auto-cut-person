@@ -58,6 +58,38 @@ describe("createHttpControlPlane", () => {
     expect(data.hasActiveTasks).toBe(false);
   });
 
+  it("persists a brief and creates a fenced storyboard task through the published endpoint", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const current = { ...project, brief: { industry: { value: "餐饮" }, creative_purpose: { value: "到店引流" }, target_audience: "附近居民", primary_message: "午市优惠" }, current_revision: { revision_id: revision.id, revision_version: 1, fencing_token: 2 } };
+    const fetchImpl = workspaceFetch((url, init) => {
+      calls.push({ url, method: init.method ?? "GET", body: typeof init.body === "string" ? init.body : undefined });
+      if (url.endsWith("/projects") && !init.method) return json({ items: [current] });
+      if (url.endsWith("/generation-capabilities")) return json({ items: [{ provider: "text-provider", capabilities: [{ kind: "llm", models: ["text-model"], operations: ["submit"] }] }] });
+      if (url.endsWith("/storyboard-generations") && init.method === "POST") return json({ id: "task-storyboard", project_id: project.id, revision_id: revision.id, type: "generation", operation: "storyboard_generation", state: "queued", updated_at: project.created_at }, 202);
+      if (url.endsWith(`/projects/${project.id}`) && init.method === "PATCH") return json({ error: { message: "Not found" } }, 404);
+      if (url.endsWith(`/projects/${project.id}`) && init.method === "PUT") return json(current);
+      return undefined;
+    });
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl });
+    await api.loadWorkspace();
+    await api.updateProject({ description: "更新描述", brief: { industry: { value: "custom", customLabel: "宠物服务" }, creativePurpose: { value: "到店引流" }, targetAudience: "附近居民", primaryMessage: "午市优惠" } });
+    await api.startStoryboardGeneration();
+    const update = calls.find((call) => call.method === "PUT");
+    expect(update?.body).toContain('"custom_label":"宠物服务"');
+    expect(calls.some((call) => call.method === "PATCH")).toBe(true);
+    const generation = calls.find((call) => call.url.endsWith("/storyboard-generations"));
+    expect(JSON.parse(generation?.body ?? "{}")).toEqual({ revision_id: revision.id, revision_version: 1, fencing_token: 2, provider: { provider: "text-provider", model: "text-model" } });
+    expect(calls.some((call) => call.url.endsWith("/tasks") && call.method === "POST")).toBe(false);
+  });
+
+  it("keeps a failed storyboard task and its server error in the refreshed workspace", async () => {
+    const failed = { id: "task-storyboard", project_id: project.id, revision_id: revision.id, type: "generation" as const, operation: "storyboard_generation" as const, state: "failed" as const, error: { message: "结构化分镜未通过校验" }, updated_at: project.created_at };
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl: workspaceFetch((url) => url.endsWith("/tasks") ? json({ items: [renderTask, failed] }) : undefined) });
+    const data = await api.loadWorkspace();
+    expect(data.generationTasks).toEqual([expect.objectContaining({ id: "task-storyboard", state: "failed", detail: "结构化分镜未通过校验" })]);
+    expect(data.hasActiveTasks).toBe(false);
+  });
+
   it("does not create a new revision for unchanged storyboard or candidate selection", async () => {
     const calls: string[] = [];
     const fetchImpl = workspaceFetch((url, init) => {
