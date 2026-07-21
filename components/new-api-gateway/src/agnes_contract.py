@@ -27,7 +27,7 @@ VIDEO_STATUS_MAP = {
 MODEL_ALIASES = {
     "agnes-2.0-flash": "Agnes-2.0-Flash",
     "agnes-image-2.0-flash": "Agnes-Image-2.0-Flash",
-    "agnes-video-v2": "Agnes-Video-V2.0",
+    "agnes-video-v2.0": "Agnes-Video-V2.0",
 }
 
 
@@ -89,21 +89,25 @@ def build_image_request(
 def build_video_request(
     prompt: str,
     *,
-    model: str = "agnes-video-v2",
-    image_url: Optional[str] = None,
-    duration: Optional[int] = None,
+    model: str = "agnes-video-v2.0",
+    image: Optional[str] = None,
+    num_frames: Optional[int] = None,
+    frame_rate: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the custom Agnes Video submission body for ``POST /v1/videos``."""
     if not prompt.strip():
         raise ContractError("prompt must not be empty")
     body: Dict[str, Any] = {"model": model, "prompt": prompt}
-    if image_url is not None:
-        validate_provider_url(image_url)
-        body["image_url"] = image_url
-    if duration is not None:
-        if duration <= 0:
-            raise ContractError("duration must be positive")
-        body["duration"] = duration
+    if image is not None:
+        validate_provider_url(image)
+        body["image"] = image
+        body["extra_body"] = {"image": image}
+    if type(num_frames) is not int or not 1 <= num_frames <= 36_000:
+        raise ContractError("num_frames must be a positive integer")
+    if type(frame_rate) is not int or not 1 <= frame_rate <= 120:
+        raise ContractError("frame_rate must be a positive integer")
+    body["num_frames"] = num_frames
+    body["frame_rate"] = frame_rate
     return body
 
 
@@ -115,7 +119,7 @@ def upstream_model(alias: str, expected_kind: Optional[str] = None) -> str:
         prefix_by_kind = {
             "llm": "agnes-2.0-flash",
             "image": "agnes-image-2.0-flash",
-            "video": "agnes-video-v2",
+            "video": "agnes-video-v2.0",
         }
         if prefix_by_kind.get(expected_kind) != alias:
             raise ContractError("model alias does not support requested capability")
@@ -212,7 +216,9 @@ def normalize_video_status(
         "status": VIDEO_STATUS_MAP[normalized_status],
     }
     if normalized_status == "completed":
+        metadata = source.get("metadata") if type(source.get("metadata")) is dict else {}
         result_url = _first_not_none(
+            metadata.get("url"),
             source.get("result_url"),
             source.get("video_url"),
             source.get("url"),
@@ -222,6 +228,16 @@ def normalize_video_status(
         if not isinstance(result_url, str) or not result_url:
             raise ContractError("completed video is missing result URL")
         result["result_url"] = validate_provider_url(result_url)
+        projected_metadata: Dict[str, Any] = {}
+        size = metadata.get("size")
+        if type(size) is dict and type(size.get("width")) is int and type(size.get("height")) is int and 1 <= size["width"] <= 16_384 and 1 <= size["height"] <= 16_384:
+            projected_metadata["width"] = size["width"]
+            projected_metadata["height"] = size["height"]
+        seconds = metadata.get("seconds")
+        if type(seconds) in {int, float} and not isinstance(seconds, bool) and 0 < seconds <= 300:
+            projected_metadata["duration_seconds"] = seconds
+        if projected_metadata:
+            result["metadata"] = projected_metadata
     if normalized_status == "failed":
         error = _first_not_none(source.get("error"), payload.get("error"))
         result["error"] = normalize_error(error if isinstance(error, Mapping) else source)

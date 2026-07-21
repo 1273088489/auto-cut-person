@@ -351,6 +351,37 @@ export class DurableWorkerStore {
     }
   }
 
+  async completeStructuredResult(jobId, token, changes, { leaseContext = null } = {}) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (leaseContext && !await lockValidQueueLease(client, leaseContext)) {
+        await client.query("ROLLBACK");
+        return { updated: false, acknowledged: false, job: await this.get(jobId) };
+      }
+      const selected = await client.query("SELECT * FROM worker_jobs WHERE job_id = $1 FOR UPDATE", [jobId]);
+      const current = selected.rows[0];
+      if (!current || current.state !== "in_progress" || current.result_lease_token !== token || current.kind !== "llm") {
+        await client.query("ROLLBACK");
+        return { updated: false, job: current ? jobRow(current) : null };
+      }
+      const result = changes?.result;
+      if (!result || typeof result !== "object" || Array.isArray(result)) throw new TypeError("structured result is required");
+      const updated = await client.query(`UPDATE worker_jobs SET state = 'succeeded', result = $2::jsonb, completed_at = $3::timestamptz,
+        result_lease_token = NULL, result_leased_until = NULL, version = version + 1, updated_at = now()
+        WHERE job_id = $1 AND state = 'in_progress' AND result_lease_token = $4 AND result_leased_until > now()
+          AND (deadline_at IS NULL OR deadline_at > now()) RETURNING *`, [jobId, JSON.stringify(result), changes.completed_at, token]);
+      if (updated.rowCount !== 1) { await client.query("ROLLBACK"); return { updated: false, job: jobRow(current) }; }
+      if (leaseContext && !await acknowledgeLockedMessage(client, leaseContext)) { await client.query("ROLLBACK"); return { updated: false, acknowledged: false, job: jobRow(current) }; }
+      await client.query("COMMIT");
+      if (leaseContext) await bestEffort(this.signals.remove(leaseContext.messageId));
+      return { updated: true, acknowledged: Boolean(leaseContext), job: jobRow(updated.rows[0]) };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally { client.release(); }
+  }
+
   async transitionAndAcknowledge(jobId, {
     expectedStates,
     expectedVersion,
@@ -985,9 +1016,12 @@ function persistableRequest(request) {
   const result = {};
   for (const field of [
     "request_id", "workspace_id", "idempotency_key", "provider", "model", "kind",
-    "prompt", "duration_seconds", "aspect_ratio"
+    "prompt", "duration_seconds", "seconds", "num_frames", "frame_rate", "operation"
   ]) {
     if (["string", "number", "boolean"].includes(typeof request[field])) result[field] = request[field];
+  }
+  if (Array.isArray(request.messages)) {
+    result.messages = request.messages.slice(0, 16).map((message) => projectScalars(message, ["role", "content"]));
   }
   if (Array.isArray(request.inputs)) {
     result.inputs = request.inputs.slice(0, 2).map((input) => projectScalars(input, ["asset_id", "role", "mime_type"]));
@@ -999,7 +1033,11 @@ function persistableRequest(request) {
 }
 
 function persistableProviderReference(reference) {
-  return projectScalars(reference, ["externalJobId", "taskId", "videoId"]);
+  const result = projectScalars(reference, ["externalJobId", "taskId", "videoId"]);
+  if (reference?.structuredResult && typeof reference.structuredResult === "object" && !Array.isArray(reference.structuredResult)) {
+    result.structuredResult = JSON.parse(JSON.stringify(reference.structuredResult));
+  }
+  return result;
 }
 
 function projectScalars(value, fields) {

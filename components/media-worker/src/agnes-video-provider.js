@@ -33,18 +33,24 @@ export class AgnesVideoProvider extends Provider {
   }
 
   async submit(request, { signal } = {}) {
-    if (request.kind !== "video") {
+    if (request.kind !== "video" || request.model !== "agnes-video-v2.0") {
       throw new WorkerError("UNSUPPORTED_CAPABILITY", "Agnes Video accepts video requests only");
     }
+    const seconds = positiveInteger(request.seconds ?? request.duration_seconds, "seconds", 300);
+    const frameRate = positiveInteger(request.frame_rate ?? 24, "frame_rate", 120);
+    const numFrames = positiveInteger(request.num_frames ?? seconds * frameRate, "num_frames", 36_000);
+    if (numFrames !== seconds * frameRate) throw new WorkerError("INVALID_REQUEST", "num_frames must match seconds and frame_rate");
+    const image = request.image ?? request.image_url ?? null;
     const response = await this.transport.submit({
       request_id: request.request_id,
       idempotency_key: request.idempotency_key,
       model: request.model,
       prompt: request.prompt,
-      duration: request.duration_seconds,
-      aspect_ratio: request.aspect_ratio,
-      inputs: request.inputs ?? [],
-      options: request.options ?? {}
+      num_frames: numFrames,
+      frame_rate: frameRate,
+      ...(image ? { image } : {}),
+      extra_body: { ...(request.extra_body ?? {}), ...(image ? { image } : {}) },
+      metadata: { ...(request.metadata ?? {}), seconds, ...(request.size ? { size: request.size } : {}) }
     }, { signal });
     const taskId = requiredString(dataField(response, "task_id"), "task_id");
     const videoId = requiredString(dataField(response, "video_id"), "video_id");
@@ -70,12 +76,14 @@ export class AgnesVideoProvider extends Provider {
     if (STATUS_MAP[raw] !== "completed") {
       throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Provider result is not complete");
     }
-    const temporaryUrl = validateTemporaryUrl(firstDataField(response, ["result_url", "video_url", "url"]));
+    const rawMetadata = dataField(response, "metadata");
+    const metadata = sanitizeMetadata(rawMetadata);
+    const temporaryUrl = validateTemporaryUrl(firstDataField(response, ["result_url", "video_url", "url"]) ?? dataField(rawMetadata, "url"));
     const mimeType = dataField(response, "mime_type");
     return {
       temporaryUrl,
       mimeType: typeof mimeType === "string" ? mimeType : "video/mp4",
-      metadata: sanitizeMetadata(dataField(response, "metadata"))
+      metadata
     };
   }
 
@@ -133,6 +141,11 @@ export class AgnesVideoProvider extends Provider {
     }
     return event;
   }
+}
+
+function positiveInteger(value, field, maximum) {
+  if (!Number.isInteger(value) || value < 1 || value > maximum) throw new WorkerError("INVALID_REQUEST", `${field} is invalid`);
+  return value;
 }
 
 function normalizeStatus(value) {

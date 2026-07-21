@@ -27,7 +27,7 @@ test("Gateway transport uses only the authenticated versioned video endpoints", 
     }
   });
   const provider = new AgnesVideoProvider({ transport, webhookSecret: "synthetic-webhook-secret" });
-  const reference = await provider.submit({ kind: "video", request_id: "request-1", idempotency_key: "idempotency-1", model: "agnes-video-v2", prompt: "fixture" });
+  const reference = await provider.submit({ kind: "video", request_id: "request-1", idempotency_key: "idempotency-1", model: "agnes-video-v2.0", prompt: "fixture", duration_seconds: 5 });
   await provider.status(reference);
   assert.equal(calls[0].url, "https://gateway.invalid/internal/v1/videos");
   assert.equal(calls[0].options.headers["Idempotency-Key"], "idempotency-1");
@@ -57,7 +57,7 @@ test("Gateway request and response bodies are bounded", async () => {
     bearerToken: "synthetic-worker-token",
     fetchImpl: async () => new Response(JSON.stringify({ value: "x".repeat(1024 * 1024) }), { status: 200 })
   });
-  await assert.rejects(transport.submit({ request_id: "request-1", idempotency_key: "idempotency-1", model: "agnes-video-v2", prompt: "x".repeat(16_385) }), { code: "INVALID_REQUEST" });
+  await assert.rejects(transport.submit({ request_id: "request-1", idempotency_key: "idempotency-1", model: "agnes-video-v2.0", prompt: "x".repeat(16_385), num_frames: 120, frame_rate: 24, extra_body: {}, metadata: { seconds: 5 } }), { code: "INVALID_REQUEST" });
   await assert.rejects(transport.poll("/agnesapi?video_id=video-1"), { code: "OUTPUT_VALIDATION_FAILED" });
 });
 

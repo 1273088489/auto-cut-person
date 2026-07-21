@@ -7,6 +7,7 @@ import {
   providerReportedFailure
 } from "./errors.js";
 import { assertProvider } from "./provider.js";
+import { ProviderRegistry } from "./provider-registry.js";
 import { assertPublicProviderUrl } from "./transports.js";
 
 const ACTIVE = ["queued", "in_progress"];
@@ -18,6 +19,7 @@ const PROVIDER_EVENT_STATES = new Set([
 export class MediaWorker {
   constructor({
     provider,
+    providerRegistry = null,
     providerId = null,
     jobs,
     queue,
@@ -33,6 +35,7 @@ export class MediaWorker {
     output = {}
   }) {
     this.provider = assertProvider(provider);
+    this.providerRegistry = providerRegistry === null ? null : (providerRegistry instanceof ProviderRegistry ? providerRegistry : new ProviderRegistry({ providers: providerRegistry.providers ?? providerRegistry }));
     this.providerId = typeof providerId === "string" && providerId.trim() !== "" ? providerId.trim() : null;
     this.jobs = jobs;
     this.queue = queue;
@@ -45,11 +48,11 @@ export class MediaWorker {
     this.clearTimer = clearTimer;
     this.idFactory = idFactory;
     this.poll = {
-      initialMs: 1000,
+      initialMs: 5_000,
       maxMs: 30_000,
       multiplier: 2,
       jitter: 0.2,
-      timeoutMs: 15 * 60_000,
+      timeoutMs: 90 * 60_000,
       maxAttempts: 8,
       resultLeaseMs: 60_000,
       submissionLeaseMs: 60_000,
@@ -66,6 +69,8 @@ export class MediaWorker {
 
   async submit(request, { signal = null, deadlineAt = null } = {}) {
     validateRequest(request);
+    // Reject an undeclared capability before reserving a durable execution.
+    this.#providerForRequest(request);
     if (signal?.aborted) throw this.#aborted("submit");
     let stored;
     try {
@@ -112,7 +117,7 @@ export class MediaWorker {
           submissionToken,
           submissionLeaseMs,
           signal,
-          (providerSignal) => this.provider.submit(request, {
+          (providerSignal) => this.#providerForRequest(request).submit(request, {
             requestId: request.request_id,
             idempotencyKey: request.idempotency_key,
             signal: providerSignal
@@ -196,7 +201,7 @@ export class MediaWorker {
       let status;
       try {
         status = await this.#withinDeadline(
-          (operationSignal) => this.provider.status(job.providerReference, { signal: operationSignal }),
+          (operationSignal) => this.#providerForJob(job).status(job.providerReference, { signal: operationSignal }),
           deadline,
           "poll",
           signal
@@ -244,7 +249,7 @@ export class MediaWorker {
     if (!job.providerReference) throw new WorkerError("JOB_NOT_CANCELLABLE", "Job has not been submitted");
     try {
       const result = await this.#withinDeadline(
-        (signal) => this.provider.cancel(job.providerReference, { signal }),
+        (signal) => this.#providerForJob(job).cancel(job.providerReference, { signal }),
         this.clock() + Math.min(this.poll.timeoutMs, 30_000),
         "cancel"
       );
@@ -359,13 +364,13 @@ export class MediaWorker {
 
   async #retryOrFinish(jobId, error, attempt, deadline, leaseContext = null) {
     if (!error.retryable || attempt + 1 >= this.poll.maxAttempts) return this.#fail(jobId, error, leaseContext);
-    const delayed = await this.#delay(attempt, deadline);
+    const delayed = await this.#delay(attempt, deadline, error.details?.retry_after_seconds);
     return delayed ? null : this.#expire(jobId, leaseContext);
   }
 
-  async #delay(attempt, deadline) {
+  async #delay(attempt, deadline, retryAfterSeconds = null) {
     const delay = Math.min(
-      exponentialBackoff(attempt, this.poll),
+      Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : exponentialBackoff(attempt, this.poll),
       Math.max(0, deadline - this.clock())
     );
     if (delay <= 0) return false;
@@ -411,7 +416,7 @@ export class MediaWorker {
     try {
       const idempotencyKey = `provider-result:${jobId}`;
       let stored = null;
-      if (typeof this.objectStore.getByIdempotencyKey === "function") {
+      if (job.kind !== "llm" && typeof this.objectStore?.getByIdempotencyKey === "function") {
         stored = await this.#withinDeadline(
           (signal) => this.objectStore.getByIdempotencyKey({
             workspaceId: job.workspace_id,
@@ -425,11 +430,22 @@ export class MediaWorker {
       }
       if (!stored) {
         const result = await this.#withinDeadline(
-          (signal) => this.provider.result(reference, { signal }),
+          (signal) => this.#providerForJob(job).result(reference, { signal }),
           deadline,
           "result",
           externalSignal
         );
+        if (result?.structuredResult) {
+          const updated = await this.jobs.completeStructuredResult(jobId, token, {
+            state: "succeeded",
+            completed_at: this.#nowIso(),
+            result: result.structuredResult
+          }, { now: this.clock(), leaseContext });
+          if (!updated.updated) throw new WorkerError("PROVIDER_UNAVAILABLE", "Structured result persistence lease was lost", { retryable: true, details: { stage: "result_persistence" } });
+          if (updated.acknowledged) leaseContext.acknowledged = true;
+          completed = true;
+          return await this.jobs.publicJob(jobId);
+        }
         assertSafeProviderUrl(result.temporaryUrl);
         let downloaded;
         try {
@@ -657,6 +673,14 @@ export class MediaWorker {
     const job = await this.jobs.get(jobId);
     if (!job) throw new WorkerError("JOB_NOT_FOUND", "Job does not exist");
     return job;
+  }
+
+  #providerForRequest(request) {
+    return this.providerRegistry ? this.providerRegistry.resolve(request) : this.provider;
+  }
+
+  #providerForJob(job) {
+    return this.#providerForRequest({ provider: job.provider, model: job.model, kind: job.kind });
   }
 
   #nowIso() {

@@ -53,6 +53,13 @@ export class GatewayHttpTransport {
     return this.#json("POST", `/internal/v1/videos/${encodeURIComponent(videoId)}/cancel`, {}, {}, signal);
   }
 
+  async deepseekChat(input = {}, { signal } = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input) || !Array.isArray(input.messages)) {
+      throw new WorkerError("INVALID_REQUEST", "DeepSeek request is invalid");
+    }
+    return this.#json("POST", "/internal/v1/deepseek/chat", input, {}, signal);
+  }
+
   async #json(method, path, body, extraHeaders = {}, signal) {
     if (signal?.aborted) throw new WorkerError("PROVIDER_UNAVAILABLE", "Gateway operation was interrupted", { retryable: true, details: { stage: "gateway_transport" } });
     const controller = new AbortController();
@@ -388,10 +395,11 @@ function validateGatewayVideoInput(input) {
     const value = input[field];
     if (typeof value !== "string" || value.trim() === "" || value.length > maximum) throw new WorkerError("INVALID_REQUEST", `Gateway video ${field} is invalid`);
   }
-  if (input.duration !== undefined && (!Number.isInteger(input.duration) || input.duration < 1 || input.duration > 300)) throw new WorkerError("INVALID_REQUEST", "Gateway video duration is invalid");
-  if (input.aspect_ratio !== undefined && (typeof input.aspect_ratio !== "string" || input.aspect_ratio.length > 32)) throw new WorkerError("INVALID_REQUEST", "Gateway video aspect_ratio is invalid");
-  if (input.inputs !== undefined && (!Array.isArray(input.inputs) || input.inputs.length > 16)) throw new WorkerError("INVALID_REQUEST", "Gateway video inputs are invalid");
-  if (input.options !== undefined && (!input.options || typeof input.options !== "object" || Array.isArray(input.options))) throw new WorkerError("INVALID_REQUEST", "Gateway video options are invalid");
+  if (!Number.isInteger(input.num_frames) || input.num_frames < 1 || input.num_frames > 36_000) throw new WorkerError("INVALID_REQUEST", "Gateway video num_frames is invalid");
+  if (!Number.isInteger(input.frame_rate) || input.frame_rate < 1 || input.frame_rate > 120) throw new WorkerError("INVALID_REQUEST", "Gateway video frame_rate is invalid");
+  if (input.image !== undefined && (typeof input.image !== "string" || input.image.length > 4096)) throw new WorkerError("INVALID_REQUEST", "Gateway video image is invalid");
+  if (!input.extra_body || typeof input.extra_body !== "object" || Array.isArray(input.extra_body) || Object.keys(input.extra_body).some((key) => key !== "image")) throw new WorkerError("INVALID_REQUEST", "Gateway video extra_body is invalid");
+  if (!input.metadata || typeof input.metadata !== "object" || Array.isArray(input.metadata) || Object.keys(input.metadata).some((key) => !["seconds", "size"].includes(key)) || !Number.isInteger(input.metadata.seconds) || input.metadata.seconds < 1) throw new WorkerError("INVALID_REQUEST", "Gateway video metadata is invalid");
 }
 async function readGatewayResponse(response, maximum) {
   const declared = response.headers?.get?.("content-length");
