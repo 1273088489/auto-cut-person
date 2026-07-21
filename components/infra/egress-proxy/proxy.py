@@ -179,7 +179,7 @@ class EgressProxyHandler(socketserver.BaseRequestHandler):
             if request_line == "GET /healthz HTTP/1.1" and ("host", "localhost") in headers:
                 self.request.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 return
-            host, targets = evaluate_connect_request(raw, self.server.resolver)
+            host, targets = evaluate_connect_request(raw, self.server.resolver, self.server.allowed_hosts)
             last_error: Exception | None = None
             for target in targets:
                 try:
@@ -226,10 +226,13 @@ class EgressProxyServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address, *, resolver=socket.getaddrinfo, connector=connect_pinned, audit=None):
+    def __init__(self, address, *, resolver=socket.getaddrinfo, connector=connect_pinned, audit=None, allowed_hosts=()):
         self.resolver = resolver
         self.connector = connector
         self.audit = audit or AuditSink()
+        self.allowed_hosts = frozenset(_normalize_allowed_host(host) for host in allowed_hosts)
+        if not self.allowed_hosts:
+            raise ValueError("at least one allowed host is required")
         super().__init__(address, EgressProxyHandler)
 
 
@@ -251,7 +254,7 @@ def _parse_request(raw: bytes) -> tuple[str, list[tuple[str, str]]]:
     return lines[0], headers
 
 
-def evaluate_connect_request(raw: bytes, resolver: Resolver = socket.getaddrinfo) -> tuple[str, list[ResolvedTarget]]:
+def evaluate_connect_request(raw: bytes, resolver: Resolver = socket.getaddrinfo, allowed_hosts: Iterable[str] | None = None) -> tuple[str, list[ResolvedTarget]]:
     if raw.endswith(b"\r\n\r\n"):
         raw = raw[:-4]
     request_line, headers = _parse_request(raw)
@@ -264,7 +267,16 @@ def evaluate_connect_request(raw: bytes, resolver: Resolver = socket.getaddrinfo
     if any(name == "proxy-authorization" for name, _value in headers):
         raise PolicyDenied("proxy_credentials_not_accepted")
     host, port = parse_authority(authority)
+    if allowed_hosts is not None and host not in frozenset(allowed_hosts):
+        raise PolicyDenied("host_not_allowed")
     return host, resolve_public_targets(host, port, resolver)
+
+
+def _normalize_allowed_host(value: str) -> str:
+    host, _port = parse_authority(f"{value.strip()}:443")
+    if _is_literal(host):
+        raise ValueError("allowed hosts must be DNS names")
+    return host
 
 
 def validate_tls_record(value: bytes) -> None:
@@ -395,13 +407,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="AUTO-cut controlled HTTPS egress proxy")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=3128)
+    parser.add_argument("--allow-hosts", required=True, help="comma-separated DNS hosts permitted for HTTPS CONNECT")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     if args.check:
         if not 1 <= args.port <= 65535:
             raise SystemExit("invalid proxy port")
         return
-    with EgressProxyServer((args.host, args.port)) as server:
+    allowed_hosts = tuple(item.strip() for item in args.allow_hosts.split(",") if item.strip())
+    with EgressProxyServer((args.host, args.port), allowed_hosts=allowed_hosts) as server:
         server.serve_forever()
 
 

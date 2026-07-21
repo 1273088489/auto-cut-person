@@ -40,7 +40,8 @@ write_secret "$secrets_dir/control_plane_renderer_token" "local-control-renderer
 # Compose file-backed secrets retain host mode; the fixed renderer UID needs read access.
 chmod 644 "$secrets_dir/control_plane_renderer_token"
 write_secret "$secrets_dir/agnes_webhook_secret" "local-webhook-$(random_hex 24)"
-write_secret "$secrets_dir/agnes_video_api_key" "disabled-video-$(random_hex 24)"
+write_secret "$secrets_dir/synthetic_deepseek_api_key" "disabled-deepseek-$(random_hex 24)"
+write_secret "$secrets_dir/synthetic_provider_token" "synthetic-provider-$(random_hex 24)"
 write_secret "$secrets_dir/web_session_token" "local-session-$(random_hex 24)"
 
 generate_synthetic_provider_tls() {
