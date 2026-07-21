@@ -38,9 +38,10 @@ const readyWorkspace = (): WorkspaceData => ({
   project: {
     id: "project-demo",
     name: "巷口牛肉面 · 午市套餐",
-    category: "餐饮门店",
-    offer: "工作日双人套餐立减 12 元",
-    audience: "周边写字楼 22-35 岁上班族",
+    description: "工作日双人套餐立减 12 元",
+    version: 1,
+    brief: { industry: { value: "餐饮" }, creativePurpose: { value: "到店引流" }, targetAudience: "周边写字楼 22-35 岁上班族", primaryMessage: "工作日双人套餐立减 12 元" },
+    currentRevision: { revisionId: "revision-demo", revisionVersion: 1, fencingToken: 1 },
     createdAt: "2026-07-18T02:20:00.000Z"
   },
   assets: [
@@ -75,7 +76,8 @@ const readyWorkspace = (): WorkspaceData => ({
     { id: "export-1", name: "巷口牛肉面_午市套餐_竖版.mp4", profile: "竖版 1080 × 1920", state: "succeeded", createdAt: "2026-07-17T08:26:00.000Z", sizeLabel: "28.4 MB" },
     { id: "export-2", name: "巷口牛肉面_午市套餐_方形.mp4", profile: "方形 1080 × 1080", state: "failed", createdAt: "2026-07-16T09:05:00.000Z" }
   ],
-  hasActiveTasks: false
+  hasActiveTasks: false,
+  generationTasks: []
 });
 
 export interface MockOptions {
@@ -103,12 +105,33 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
     },
     async createProject(input: ProjectInput) {
       await pause(delay);
-      const project: Project = { id: `project-${Date.now()}`, ...input, createdAt: new Date().toISOString() };
+      const project: Project = { id: `project-${Date.now()}`, ...input, version: 1, currentRevision: { revisionId: "revision-demo", revisionVersion: 1, fencingToken: 1 }, createdAt: new Date().toISOString() };
       data.project = project;
       if (data.scenes.length === 0) data.scenes = clone(initialScenes);
       data.candidates = clone(candidates);
       data.hasActiveTasks = false;
       return clone(project);
+    },
+    async updateProject(input) {
+      await pause(delay);
+      if (!data.project) throw new ControlPlaneApiError("请先创建项目", "request");
+      data.project = { ...data.project, ...input, version: (data.project.version ?? 0) + 1, currentRevision: { revisionId: `revision-${Date.now()}`, revisionVersion: (data.project.currentRevision?.revisionVersion ?? 0) + 1, fencingToken: (data.project.currentRevision?.fencingToken ?? 0) + 1 } };
+      return clone(data.project);
+    },
+    async startDescriptionSuggestion() {
+      await pause(delay);
+      if (!data.project) throw new ControlPlaneApiError("请先创建项目", "request");
+      const task = { id: `task-description-${Date.now()}`, operation: "description_suggestion" as const, state: "succeeded" as const, detail: "描述建议已准备好", updatedAt: new Date().toISOString(), suggestion: { baseDescription: data.project.description ?? "", suggestedDescription: `${data.project.description ?? data.project.brief?.primaryMessage ?? ""}，突出核心卖点与清晰行动号召。` } };
+      data.generationTasks = [task, ...data.generationTasks];
+      return clone(task);
+    },
+    async startStoryboardGeneration() {
+      await pause(delay);
+      const task = { id: `task-storyboard-${Date.now()}`, operation: "storyboard_generation" as const, state: "succeeded" as const, detail: "四段分镜与三个创作方向已准备好", updatedAt: new Date().toISOString() };
+      data.generationTasks = [task, ...data.generationTasks];
+      data.scenes = clone(initialScenes);
+      data.candidates = clone(candidates);
+      return clone(task);
     },
     async uploadAssets(files: File[]) {
       await pause(delay);

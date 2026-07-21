@@ -4,6 +4,8 @@ import type {
   Candidate,
   ControlPlaneApi,
   ExportRecord,
+  GenerationTask,
+  ProjectBrief,
   PreviewMedia,
   Project,
   RenderJob,
@@ -52,10 +54,14 @@ interface HttpTask {
   project_id?: string;
   revision_id?: string;
   type: "generation" | "render" | "export";
+  operation?: GenerationTask["operation"];
+  revision_version?: number;
+  fencing_token?: number;
   state: TaskState;
   stages?: Array<{ id: string; label: string; state: "complete" | "active" | "pending" | "failed"; percent?: number }>;
   progress?: { message?: string; percent?: number };
   error?: { message?: string };
+  effect?: { kind?: string; suggestion?: { base_description: string; suggested_description: string } };
   preview_asset_id?: string;
   updated_at: string;
 }
@@ -71,6 +77,13 @@ interface HttpRevision {
     render_task_id?: string | null;
   };
 }
+
+interface HttpProject {
+  id: string; name: string; description?: string; version: number; created_at: string;
+  brief?: { industry: { value: string; custom_label?: string }; creative_purpose: { value: string; custom_label?: string }; target_audience: string; primary_message: string };
+  current_revision?: { revision_id: string; revision_version: number; fencing_token: number };
+}
+interface HttpCapability { provider: string; capabilities: Array<{ kind: "llm" | "video"; models: string[]; operations: string[] }>; }
 
 interface HttpExport {
   id: string;
@@ -158,6 +171,17 @@ const toRender = (task: HttpTask | undefined, assets: Map<string, Asset>): Rende
   };
 };
 
+const toBrief = (brief: HttpProject["brief"]): ProjectBrief | undefined => brief && ({
+  industry: { value: brief.industry.value, customLabel: brief.industry.custom_label },
+  creativePurpose: { value: brief.creative_purpose.value, customLabel: brief.creative_purpose.custom_label },
+  targetAudience: brief.target_audience, primaryMessage: brief.primary_message
+});
+const toProject = (project: HttpProject) => ({ id: project.id, name: project.name, description: project.description, version: project.version, createdAt: project.created_at, brief: toBrief(project.brief), currentRevision: project.current_revision ? { revisionId: project.current_revision.revision_id, revisionVersion: project.current_revision.revision_version, fencingToken: project.current_revision.fencing_token } : undefined });
+const toGenerationTask = (task: HttpTask): GenerationTask => ({
+  id: task.id, operation: task.operation!, state: task.state, detail: task.error?.message ?? task.progress?.message ?? (task.state === "succeeded" ? "生成已完成" : "正在生成"), updatedAt: task.updated_at,
+  ...(task.effect?.kind === "description_suggestion" && task.effect.suggestion ? { suggestion: { baseDescription: task.effect.suggestion.base_description, suggestedDescription: task.effect.suggestion.suggested_description } } : {})
+});
+
 const toExport = (value: HttpExport): ExportRecord => ({
   id: value.id,
   revisionId: value.revision_id,
@@ -185,8 +209,8 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
   const makeId = options.idFactory ?? (() => globalThis.crypto?.randomUUID?.() ?? `web-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const openDownload = options.openDownload ?? ((url: string) => window.location.assign(url));
   const assetNames = new Map<string, string>();
-  const state: { project?: Project; revision?: HttpRevision; approval?: ApprovalRecord; scenes: StoryboardScene[]; candidates: Candidate[]; selected: string | null; renderTaskId?: string } = {
-    scenes: [], candidates: [], selected: null
+  const state: { project?: Project; revision?: HttpRevision; approval?: ApprovalRecord; scenes: StoryboardScene[]; candidates: Candidate[]; selected: string | null; renderTaskId?: string; generationTasks: GenerationTask[] } = {
+    scenes: [], candidates: [], selected: null, generationTasks: []
   };
 
   async function request<T>(path: string, init: RequestInit = {}, withIdempotency = false): Promise<T> {
@@ -202,8 +226,8 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     if (!response.ok) {
       let payload: { error?: { message?: string; retryable?: boolean } } = {};
       try { payload = await response.json() as typeof payload; } catch { /* non-JSON error */ }
-      if (response.status === 401) throw new ControlPlaneApiError(payload.error?.message ?? "当前账号无权访问此工作区", "unauthorized");
-      throw new ControlPlaneApiError(payload.error?.message ?? "请求未完成，请重试", "request", Boolean(payload.error?.retryable) || response.status >= 500);
+      if (response.status === 401) throw new ControlPlaneApiError(payload.error?.message ?? "当前账号无权访问此工作区", "unauthorized", false, response.status);
+      throw new ControlPlaneApiError(payload.error?.message ?? "请求未完成，请重试", "request", Boolean(payload.error?.retryable) || response.status >= 500, response.status);
     }
     if (response.status === 204) return undefined as T;
     return await response.json() as T;
@@ -213,7 +237,7 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
 
   async function loadWorkspace(signal?: AbortSignal): Promise<WorkspaceData> {
     const [projects, assetsResponse, tasks, approvals, exports] = await Promise.all([
-      request<{ items: Array<{ id: string; name: string; description?: string; version: number; created_at: string }> }>(path("/projects"), { signal }),
+      request<{ items: HttpProject[] }>(path("/projects"), { signal }),
       request<{ items: HttpAsset[] }>(path("/assets"), { signal }),
       request<{ items: HttpTask[] }>(path("/tasks"), { signal }),
       request<{ items: HttpApproval[] }>(path("/approvals"), { signal }),
@@ -223,12 +247,7 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
       ? projects.items.find((project) => project.id === options.projectId)
       : [...projects.items].sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
     if (options.projectId && !projectDto) throw new ControlPlaneApiError("指定的项目不存在或不可访问", "request");
-    const project = projectDto ? {
-      id: projectDto.id, name: projectDto.name, description: projectDto.description, version: projectDto.version, createdAt: projectDto.created_at,
-      category: state.project?.id === projectDto.id ? state.project.category : undefined,
-      offer: state.project?.id === projectDto.id ? state.project.offer : undefined,
-      audience: state.project?.id === projectDto.id ? state.project.audience : undefined
-    } : null;
+    const project = projectDto ? toProject(projectDto) : null;
     const assets = assetsResponse.items.map((asset) => toAsset(asset, assetNames));
     const assetMap = new Map(assets.map((asset) => [asset.id, asset]));
     let projectRevisions: HttpRevision[] = [];
@@ -242,6 +261,7 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     const projectTasks = tasks.items.filter((task) =>
       (projectDto && task.project_id === projectDto.id) || (task.revision_id ? projectRevisionIds.has(task.revision_id) : false));
     const projection = revision?.projection;
+    const generationTasks = projectTasks.filter((task) => task.type === "generation" && task.operation).map(toGenerationTask).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const currentRenderTasks = revision
       ? projectTasks.filter((task) => task.type === "render" && task.revision_id === revision.id)
       : [];
@@ -259,10 +279,11 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     state.selected = projection?.selected_candidate_id ?? null;
     state.renderTaskId = renderTask?.id;
     state.approval = approval ?? undefined;
+    state.generationTasks = generationTasks;
     const projectExports = exports.items.filter((record) => projectRevisionIds.has(record.revision_id));
     const mappedExports = projectExports.map(toExport);
     const hasActiveTasks = projectTasks.some((task) => !TERMINAL_TASKS.has(task.state)) || projectExports.some((record) => !TERMINAL_TASKS.has(record.state));
-    return { project, assets, scenes: state.scenes, candidates: state.candidates, selectedCandidateId: state.selected, render, preview, approval, exports: mappedExports, hasActiveTasks };
+    return { project, assets, scenes: state.scenes, candidates: state.candidates, selectedCandidateId: state.selected, render, preview, approval, exports: mappedExports, hasActiveTasks, generationTasks };
   }
 
   async function createRevision(): Promise<HttpRevision> {
@@ -287,17 +308,52 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     return toRender(task, new Map()) ?? { id: task.id, state: task.state, stages: [], detail: "正在处理", updatedAt: task.updated_at };
   }
 
+  async function startGeneration(suffix: "description-suggestions" | "storyboard-generations"): Promise<GenerationTask> {
+    if (!state.project?.currentRevision) throw new ControlPlaneApiError("请先保存完整项目资料", "request");
+    const capabilities = await request<{ items: HttpCapability[] }>(path("/generation-capabilities"));
+    const capability = capabilities.items.flatMap((entry) => entry.capabilities.map((item) => ({ provider: entry.provider, ...item })))
+      .find((item) => item.kind === "llm" && item.operations.includes("submit") && item.models.length > 0);
+    if (!capability) throw new ControlPlaneApiError("当前工作区没有可用的文本生成能力", "request");
+    const fence = state.project.currentRevision;
+    const task = await request<HttpTask>(path(`/projects/${encodeURIComponent(state.project.id)}/${suffix}`), {
+      method: "POST", body: JSON.stringify({ revision_id: fence.revisionId, revision_version: fence.revisionVersion, fencing_token: fence.fencingToken, provider: { provider: capability.provider, model: capability.models[0] } })
+    }, true);
+    const mapped = toGenerationTask(task);
+    state.generationTasks = [mapped, ...state.generationTasks.filter((item) => item.id !== mapped.id)];
+    return mapped;
+  }
+
   const api: ControlPlaneApi = {
     loadWorkspace,
     refreshWorkspace: loadWorkspace,
     async createProject(input) {
-      const projectDto = await request<{ id: string; name: string; description?: string; version: number; created_at: string }>(path("/projects"), {
-        method: "POST", body: JSON.stringify({ name: input.name, description: (input.description ?? input.offer) || undefined })
+      const projectDto = await request<HttpProject>(path("/projects"), {
+        method: "POST", body: JSON.stringify({ name: input.name, description: input.description })
       }, true);
-      const project = { id: projectDto.id, name: projectDto.name, description: projectDto.description, version: projectDto.version, createdAt: projectDto.created_at, category: input.category, offer: input.offer, audience: input.audience };
-      state.project = project;
+      // Creation only publishes name/description; persist the complete brief with the fenced project update.
+      state.project = toProject(projectDto);
+      const project = await api.updateProject({ description: input.description, brief: input.brief });
       return project;
     },
+    async updateProject(input) {
+      if (!state.project) throw new ControlPlaneApiError("请先创建项目", "request");
+      const body = { description: input.description, brief: { industry: { value: input.brief.industry.value, ...(input.brief.industry.customLabel ? { custom_label: input.brief.industry.customLabel } : {}) }, creative_purpose: { value: input.brief.creativePurpose.value, ...(input.brief.creativePurpose.customLabel ? { custom_label: input.brief.creativePurpose.customLabel } : {}) }, target_audience: input.brief.targetAudience, primary_message: input.brief.primaryMessage } };
+      const requestUpdate = (method: "PATCH" | "PUT") => request<HttpProject>(path(`/projects/${encodeURIComponent(state.project!.id)}`), { method, body: JSON.stringify(body), headers: { "If-Match": `"${state.project!.version}"` } }, true);
+      let response: HttpProject;
+      try {
+        response = await requestUpdate("PATCH");
+      } catch (error) {
+        // NXT-015's runtime currently exposes PUT while the published v1 contract specifies PATCH.
+        if (!(error instanceof ControlPlaneApiError) || ![404, 405].includes(error.status ?? 0)) throw error;
+        response = await requestUpdate("PUT");
+      }
+      const project = toProject(response);
+      state.project = project;
+      state.revision = undefined;
+      return project;
+    },
+    async startDescriptionSuggestion() { return startGeneration("description-suggestions"); },
+    async startStoryboardGeneration() { return startGeneration("storyboard-generations"); },
     async uploadAssets(files) {
       if (!state.project) throw new ControlPlaneApiError("请先创建项目", "request");
       const uploaded: Asset[] = [];
@@ -332,11 +388,6 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
       if (!state.candidates.some((candidate) => candidate.id === candidateId)) throw new ControlPlaneApiError("候选方案不存在", "request");
       if (state.selected === candidateId) return candidateId;
       state.selected = candidateId; await createRevision(); return candidateId;
-    },
-    async startGeneration() {
-      const revision = state.revision ?? await createRevision();
-      const task = await request<HttpTask>(path("/tasks"), { method: "POST", body: JSON.stringify({ type: "generation", project_id: state.project?.id, revision_id: revision.id, input: {} }) }, true);
-      return taskToRender(task);
     },
     async startRender(candidateId) {
       if (state.selected !== candidateId) throw new ControlPlaneApiError("请先确认候选方案", "request");

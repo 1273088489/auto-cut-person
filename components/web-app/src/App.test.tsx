@@ -38,13 +38,76 @@ describe("merchant workflow", () => {
     render(<App api={createMockControlPlane({ initialState: "empty", delay: 1 })} />);
 
     await user.type(await screen.findByLabelText("项目名称"), "夏日新品");
-    await user.type(screen.getByLabelText("经营品类"), "零售门店");
+    await user.selectOptions(screen.getByLabelText("行业分类"), "零售");
+    await user.selectOptions(screen.getByLabelText("创作目的"), "新品推广");
     await user.type(screen.getByLabelText("主要顾客"), "附近居民");
+    await user.type(screen.getByLabelText("项目描述"), "为附近居民介绍夏日新品");
     await user.type(screen.getByLabelText("本次主推信息"), "新品到店优惠");
     await user.click(screen.getByRole("button", { name: "创建项目" }));
 
     expect(await screen.findByRole("heading", { name: "汇集能证明卖点的画面" })).toBeInTheDocument();
     expect(screen.getByText("还没有素材")).toBeInTheDocument();
+  });
+
+  it("sends a custom category and purpose as a structured project brief", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ initialState: "empty", delay: 1 });
+    const createProject = vi.fn(base.createProject);
+    render(<App api={{ ...base, createProject }} />);
+
+    await user.type(await screen.findByLabelText("项目名称"), "宠物洗护新品");
+    await user.selectOptions(screen.getByLabelText("行业分类"), "custom");
+    await user.type(screen.getByLabelText("自定义行业"), "宠物服务");
+    await user.selectOptions(screen.getByLabelText("创作目的"), "custom");
+    await user.type(screen.getByLabelText("自定义目的"), "会员唤醒");
+    await user.type(screen.getByLabelText("主要顾客"), "附近养宠家庭");
+    await user.type(screen.getByLabelText("项目描述"), "新品洗护服务介绍");
+    await user.type(screen.getByLabelText("本次主推信息"), "首单优惠");
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+
+    expect(createProject).toHaveBeenCalledWith(expect.objectContaining({
+      brief: expect.objectContaining({ industry: { value: "custom", customLabel: "宠物服务" }, creativePurpose: { value: "custom", customLabel: "会员唤醒" } })
+    }));
+  });
+
+  it("restores brief fields from the refreshed server project", async () => {
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    render(<App api={{ ...base, loadWorkspace: vi.fn().mockResolvedValue(initial) }} />);
+
+    expect(await screen.findByText("到店引流")).toBeInTheDocument();
+    expect(screen.getByText("周边写字楼 22-35 岁上班族")).toBeInTheDocument();
+    expect(screen.getAllByText("工作日双人套餐立减 12 元")).toHaveLength(2);
+  });
+
+  it("does not update a project when an AI description suggestion is cancelled", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    const suggestion = { id: "description-task", operation: "description_suggestion" as const, state: "succeeded" as const, detail: "建议已准备好", updatedAt: "2026-07-21T00:00:00.000Z", suggestion: { baseDescription: "原始描述", suggestedDescription: "建议描述" } };
+    const updateProject = vi.fn(base.updateProject);
+    render(<App api={{ ...base, loadWorkspace: vi.fn().mockResolvedValue(initial), startDescriptionSuggestion: vi.fn().mockResolvedValue(suggestion), refreshWorkspace: vi.fn().mockResolvedValue({ ...initial, generationTasks: [suggestion] }), updateProject }} />);
+
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "AI 优化描述" }));
+    expect(await screen.findByText("建议描述")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByText("建议描述")).not.toBeInTheDocument();
+    expect(updateProject).not.toHaveBeenCalled();
+  });
+
+  it("applies an AI description only after explicit confirmation", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const initial = await base.loadWorkspace();
+    const suggestion = { id: "description-task", operation: "description_suggestion" as const, state: "succeeded" as const, detail: "建议已准备好", updatedAt: "2026-07-21T00:00:00.000Z", suggestion: { baseDescription: "原始描述", suggestedDescription: "建议描述" } };
+    const updateProject = vi.fn().mockResolvedValue(initial.project);
+    render(<App api={{ ...base, loadWorkspace: vi.fn().mockResolvedValue(initial), startDescriptionSuggestion: vi.fn().mockResolvedValue(suggestion), refreshWorkspace: vi.fn().mockResolvedValue({ ...initial, generationTasks: [suggestion] }), updateProject }} />);
+
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "AI 优化描述" }));
+    await user.click(await screen.findByRole("button", { name: "确认应用" }));
+    expect(updateProject).toHaveBeenCalledWith(expect.objectContaining({ description: "建议描述" }));
   });
 
   it("uses a keyboard-operable radio group for candidate selection", async () => {
@@ -86,10 +149,27 @@ describe("merchant workflow", () => {
     await user.click(screen.getByRole("button", { name: "素材" }));
     await user.upload(screen.getByLabelText("选择图片或视频素材"), new File(["video"], "fresh-upload.mp4", { type: "video/mp4" }));
 
-    expect(await screen.findByText("fresh-upload.mp4")).toBeInTheDocument();
-    expect(screen.getByText("已添加 1 个素材")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "逐镜确认叙事与口播" })).toBeInTheDocument();
     expect(uploadAssets).toHaveBeenCalledTimes(1);
     expect(refreshWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it("edits the complete brief and sends all persisted fields", async () => {
+    const user = userEvent.setup();
+    const base = createMockControlPlane({ delay: 1 });
+    const updateProject = vi.fn(base.updateProject);
+    render(<App api={{ ...base, updateProject }} />);
+    await screen.findByRole("heading", { name: /巷口牛肉面/ });
+    await user.click(screen.getByRole("button", { name: "编辑资料" }));
+    await user.selectOptions(screen.getByLabelText("行业分类"), "custom");
+    await user.type(screen.getByLabelText("自定义行业"), "餐饮连锁");
+    await user.selectOptions(screen.getByLabelText("创作目的"), "活动转化");
+    await user.clear(screen.getByLabelText("主要顾客"));
+    await user.type(screen.getByLabelText("主要顾客"), "午休上班族");
+    await user.click(screen.getByRole("button", { name: "保存项目资料" }));
+    expect(updateProject).toHaveBeenCalledWith(expect.objectContaining({
+      brief: expect.objectContaining({ industry: { value: "custom", customLabel: "餐饮连锁" }, creativePurpose: { value: "活动转化" }, targetAudience: "午休上班族" })
+    }));
   });
 
   it("refreshes an aborted upload while retaining the original upload error", async () => {
@@ -236,10 +316,10 @@ describe("merchant workflow", () => {
     await screen.findByRole("heading", { name: /巷口牛肉面/ });
 
     window.dispatchEvent(new Event("offline"));
-    expect(await screen.findByText("离线，尚未同步")).toBeInTheDocument();
+    expect((await screen.findAllByText("离线，尚未同步")).length).toBeGreaterThan(0);
 
     window.dispatchEvent(new Event("online"));
-    expect(await screen.findByText("已同步")).toBeInTheDocument();
+    expect((await screen.findAllByText("已同步")).length).toBeGreaterThan(0);
   });
 
   it("polls active tasks and stops after the refreshed workspace is terminal", async () => {

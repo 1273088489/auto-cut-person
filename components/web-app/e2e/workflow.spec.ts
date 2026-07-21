@@ -26,6 +26,11 @@ const project = {
   version: 3,
   created_at: createdAt
 };
+const createdProject = {
+  ...project,
+  brief: { industry: { value: "零售" }, creative_purpose: { value: "新品推广" }, target_audience: "附近居民", primary_message: "新品到店优惠" },
+  current_revision: { revision_id: "revision-3", revision_version: 3, fencing_token: 4 }
+};
 
 const previewAsset = {
   id: "asset-preview",
@@ -77,17 +82,18 @@ const steps = [
   ["导出记录", "获取并管理成片"]
 ] as const;
 
-async function installSyntheticRuntime(page: Page) {
-  await page.addInitScript(() => {
+async function installSyntheticRuntime(page: Page, options: { empty?: boolean } = {}) {
+  let hasProject = !options.empty;
+  await page.addInitScript(({ empty }) => {
     Object.assign(window, {
       __AUTO_CUT_CONFIG__: {
         controlPlaneBaseUrl: "https://control-plane.invalid",
         workspaceId: "workspace-synthetic",
-        projectId: "project-synthetic"
+        ...(empty ? {} : { projectId: "project-synthetic" })
       },
       __AUTO_CUT_SESSION__: { getAccessToken: () => "synthetic-browser-token" }
     });
-  });
+  }, { empty: Boolean(options.empty) });
 
   await page.route(`${controlPlaneOrigin}/**`, async (route) => {
     const request = route.request();
@@ -97,7 +103,7 @@ async function installSyntheticRuntime(page: Page) {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key",
-          "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS"
+          "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, OPTIONS"
         }
       });
       return;
@@ -105,7 +111,11 @@ async function installSyntheticRuntime(page: Page) {
 
     const path = new URL(request.url()).pathname;
     let body: unknown;
-    if (path.endsWith("/projects")) body = { items: [project] };
+    if (path.endsWith("/projects") && request.method() === "GET") body = { items: hasProject ? [options.empty ? createdProject : project] : [] };
+    else if (path.endsWith("/projects") && request.method() === "POST") { hasProject = true; body = createdProject; }
+    else if (path.endsWith(`/projects/${project.id}`) && ["PUT", "PATCH"].includes(request.method())) body = createdProject;
+    else if (path.endsWith("/generation-capabilities")) body = { items: [{ provider: "synthetic-text", capabilities: [{ kind: "llm", models: ["synthetic-model"], operations: ["submit"] }] }] };
+    else if (path.endsWith("/storyboard-generations") && request.method() === "POST") body = { id: "task-storyboard", project_id: project.id, revision_id: "revision-3", type: "generation", operation: "storyboard_generation", state: "queued", updated_at: createdAt };
     else if (path.endsWith("/assets")) body = { items: [previewAsset] };
     else if (path.endsWith("/tasks")) body = { items: [renderTask] };
     else if (path.endsWith("/approvals")) body = { items: [{ id: "approval-ready", revision_id: "revision-3", render_task_id: renderTask.id, state: "approved" }] };
@@ -218,4 +228,24 @@ test("key pages have no automatically detectable accessibility violations", asyn
   await expect(page.getByLabel("成片预览")).toBeVisible();
   result = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
   expect(result.violations).toEqual([]);
+});
+
+test("merchant can create a classified project and reach candidate selection", async ({ page }, testInfo) => {
+  await installSyntheticRuntime(page, { empty: true });
+  await page.goto("/");
+  await page.getByLabel("项目名称").fill("夏日新品");
+  await page.getByLabel("行业分类").selectOption("零售");
+  await page.getByLabel("创作目的").selectOption("新品推广");
+  await page.getByLabel("主要顾客").fill("附近居民");
+  await page.getByLabel("项目描述").fill("夏日新品到店推广");
+  await page.getByLabel("本次主推信息").fill("新品到店优惠");
+  await page.getByRole("button", { name: "创建项目" }).click();
+  await expect(page.getByRole("heading", { name: "汇集能证明卖点的画面" })).toBeVisible();
+  await openStep(page, "脚本与分镜", testInfo.project.name === "mobile");
+  await page.getByRole("button", { name: "生成脚本与分镜" }).click();
+  await openStep(page, "候选", testInfo.project.name === "mobile");
+  const candidate = page.getByRole("radio", { name: /节奏明快/ });
+  await candidate.check();
+  await expect(candidate).toBeChecked();
+  await expectNoHorizontalOverflow(page);
 });

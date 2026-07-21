@@ -8,11 +8,27 @@ export interface Project {
   name: string;
   description?: string;
   version?: number;
-  /** UI-only details retained for the current browser session. */
-  category?: string;
-  offer?: string;
-  audience?: string;
+  brief?: ProjectBrief;
+  currentRevision?: RevisionFence;
   createdAt: string;
+}
+
+export interface BriefCategory { value: string; customLabel?: string; }
+export interface ProjectBrief {
+  industry: BriefCategory;
+  creativePurpose: BriefCategory;
+  targetAudience: string;
+  primaryMessage: string;
+}
+export interface RevisionFence { revisionId: string; revisionVersion: number; fencingToken: number; }
+
+export interface GenerationTask {
+  id: string;
+  operation: "description_suggestion" | "storyboard_generation" | "candidate_generation";
+  state: TaskState;
+  detail: string;
+  updatedAt: string;
+  suggestion?: { baseDescription: string; suggestedDescription: string };
 }
 
 export interface Asset {
@@ -35,7 +51,7 @@ export interface PreviewMedia {
 
 export interface StoryboardScene {
   id: string;
-  purpose: "视觉钩子" | "卖点证明" | "使用场景" | "行动号召";
+  purpose: string;
   duration: string;
   visual: string;
   narration: string;
@@ -43,7 +59,7 @@ export interface StoryboardScene {
 
 export interface Candidate {
   id: string;
-  name: "稳妥介绍" | "节奏明快" | "卖点突出";
+  name: string;
   summary: string;
   duration: string;
   mood: string;
@@ -96,24 +112,25 @@ export interface WorkspaceData {
   approval: ApprovalRecord | null;
   exports: ExportRecord[];
   hasActiveTasks: boolean;
+  generationTasks: GenerationTask[];
 }
 
 export interface ProjectInput {
   name: string;
-  description?: string;
-  category: string;
-  offer: string;
-  audience: string;
+  description: string;
+  brief: ProjectBrief;
 }
 
 export interface ControlPlaneApi {
   loadWorkspace(signal?: AbortSignal): Promise<WorkspaceData>;
   refreshWorkspace(signal?: AbortSignal): Promise<WorkspaceData>;
   createProject(input: ProjectInput): Promise<Project>;
+  updateProject(input: Omit<ProjectInput, "name">): Promise<Project>;
+  startDescriptionSuggestion(): Promise<GenerationTask>;
+  startStoryboardGeneration(): Promise<GenerationTask>;
   uploadAssets(files: File[]): Promise<Asset[]>;
   saveStoryboard(scenes: StoryboardScene[]): Promise<StoryboardScene[]>;
   selectCandidate(candidateId: string): Promise<string>;
-  startGeneration?(): Promise<RenderJob>;
   startRender(candidateId: string): Promise<RenderJob>;
   retryRender(): Promise<RenderJob>;
   recordApproval(decision: ApprovalDecision): Promise<ApprovalRecord>;
@@ -125,7 +142,8 @@ export class ControlPlaneApiError extends Error {
   constructor(
     message: string,
     public readonly kind: "unauthorized" | "request",
-    public readonly retryable = false
+    public readonly retryable = false,
+    public readonly status?: number
   ) {
     super(message);
     this.name = "ControlPlaneApiError";

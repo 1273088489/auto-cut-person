@@ -49,9 +49,11 @@ empty, error, unauthorized, offline, and workflow states. Playwright injects a
 synthetic runtime and routes published Control Plane DTOs plus synthetic media
 fixtures through the production HTTP adapter.
 
-The published Project contract persists `name` and `description`. The project
-creation form's category and audience fields remain UI-only for the current
-browser session and are not presented as recoverable server data after reload.
+The published Project contract persists `name`, `description`, and its
+structured brief. The Web app restores the industry, creative purpose,
+audience, and primary message from that brief after refresh. Description
+suggestions stay in their generation task effect until the user explicitly
+applies one through the fenced project update endpoint.
 
 Primary owner: `frontend-developer`; UX and accessibility ownership is defined
 in `../../docs/agent-work-matrix.md`.
