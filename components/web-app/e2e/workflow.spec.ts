@@ -84,6 +84,8 @@ const steps = [
 
 async function installSyntheticRuntime(page: Page, options: { empty?: boolean } = {}) {
   let hasProject = !options.empty;
+  let candidateTask: Record<string, unknown> | null = null;
+  let storyboardGenerated = false;
   await page.addInitScript(({ empty }) => {
     Object.assign(window, {
       __AUTO_CUT_CONFIG__: {
@@ -114,10 +116,11 @@ async function installSyntheticRuntime(page: Page, options: { empty?: boolean } 
     if (path.endsWith("/projects") && request.method() === "GET") body = { items: hasProject ? [options.empty ? createdProject : project] : [] };
     else if (path.endsWith("/projects") && request.method() === "POST") { hasProject = true; body = createdProject; }
     else if (path.endsWith(`/projects/${project.id}`) && ["PUT", "PATCH"].includes(request.method())) body = createdProject;
-    else if (path.endsWith("/generation-capabilities")) body = { items: [{ provider: "synthetic-text", capabilities: [{ kind: "llm", models: ["synthetic-model"], operations: ["submit"] }] }] };
-    else if (path.endsWith("/storyboard-generations") && request.method() === "POST") body = { id: "task-storyboard", project_id: project.id, revision_id: "revision-3", type: "generation", operation: "storyboard_generation", state: "queued", updated_at: createdAt };
+    else if (path.endsWith("/generation-capabilities")) body = { items: [{ provider: "synthetic-text", capabilities: [{ kind: "llm", models: ["synthetic-model"], operations: ["submit"] }] }, { provider: "synthetic-video", capabilities: [{ kind: "video", models: ["synthetic-video-model"], operations: ["submit"] }] }] };
+    else if (path.endsWith("/storyboard-generations") && request.method() === "POST") { storyboardGenerated = true; body = { id: "task-storyboard", project_id: project.id, revision_id: "revision-3", type: "generation", operation: "storyboard_generation", state: "queued", updated_at: createdAt }; }
+    else if (path.endsWith("/candidate-generations") && request.method() === "POST") { candidateTask = { id: "task-candidate", project_id: project.id, revision_id: "revision-3", type: "generation", operation: "candidate_generation", state: "queued", updated_at: createdAt }; body = candidateTask; }
     else if (path.endsWith("/assets")) body = { items: [previewAsset] };
-    else if (path.endsWith("/tasks")) body = { items: [renderTask] };
+    else if (path.endsWith("/tasks")) body = { items: [renderTask, ...(storyboardGenerated ? [{ id: "task-storyboard", project_id: project.id, revision_id: "revision-3", type: "generation", operation: "storyboard_generation", state: "succeeded", updated_at: createdAt }] : []), ...(candidateTask ? [candidateTask] : [])] };
     else if (path.endsWith("/approvals")) body = { items: [{ id: "approval-ready", revision_id: "revision-3", render_task_id: renderTask.id, state: "approved" }] };
     else if (path.endsWith("/exports")) body = { items: [{ id: "export-ready", revision_id: "revision-3", render_task_id: renderTask.id, approval_id: "approval-ready", state: "succeeded", profile: "竖版 360 × 640", name: "巷口牛肉面_午市套餐_竖版.mp4", created_at: "2026-07-18T03:15:00.000Z" }] };
     else if (path.endsWith("/revisions")) body = { items: [{ id: "revision-3", project_id: project.id, version: 3, projection: { scenes, candidates, selected_candidate_id: "candidate-steady", render_task_id: renderTask.id } }] };
@@ -247,5 +250,7 @@ test("merchant can create a classified project and reach candidate selection", a
   const candidate = page.getByRole("radio", { name: /节奏明快/ });
   await candidate.check();
   await expect(candidate).toBeChecked();
+  await page.getByRole("button", { name: "生成候选视频" }).click();
+  await expect(page.getByRole("button", { name: "候选视频排队中" })).toBeDisabled();
   await expectNoHorizontalOverflow(page);
 });

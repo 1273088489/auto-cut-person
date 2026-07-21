@@ -389,11 +389,11 @@ async function dispatch(context) {
     const workspaceId = validateId(generationPath.workspaceId, "workspaceId");
     await authorizeWorkspace(principal, workspaceId, WRITE_ROLES, context.controlPlane);
     const body = await readJson(request, context.bodyLimitBytes);
-    const allowed = operation === "candidate_generation" ? ["revision_id", "revision_version", "fencing_token", "provider", "storyboard_task_id", "direction_index"] : ["revision_id", "revision_version", "fencing_token", "provider"];
+    const allowed = operation === "candidate_generation" ? ["revision_id", "revision_version", "fencing_token", "provider", "storyboard_task_id", "direction_index", "image_asset_id"] : ["revision_id", "revision_version", "fencing_token", "provider"];
     validateObject(body, allowed, allowed);
     const task = await context.controlPlane.createGenerationTask(actor, { workspaceId, projectId: validateId(generationPath.projectId, "projectId"), operation,
       revisionId: validateId(body.revision_id, "revision_id"), revisionVersion: validateInteger(body.revision_version, "revision_version", { min: 1 }), fencingToken: validateInteger(body.fencing_token, "fencing_token", { min: 1 }),
-      provider: providerRequest(body.provider), storyboardTaskId: body.storyboard_task_id === undefined ? null : validateId(body.storyboard_task_id, "storyboard_task_id"), directionIndex: body.direction_index === undefined ? null : validateInteger(body.direction_index, "direction_index", { min: 0, max: 2 }), idempotencyKey: idempotencyHeader(request) });
+      provider: providerRequest(body.provider), storyboardTaskId: body.storyboard_task_id === undefined ? null : validateId(body.storyboard_task_id, "storyboard_task_id"), directionIndex: body.direction_index === undefined ? null : validateInteger(body.direction_index, "direction_index", { min: 0, max: 2 }), imageAssetId: body.image_asset_id === undefined ? null : validateId(body.image_asset_id, "image_asset_id"), idempotencyKey: idempotencyHeader(request) });
     return sendJson(response, 202, taskDto(task));
   }
 

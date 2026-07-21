@@ -104,7 +104,7 @@
     },
     "CandidateGenerationRequest": {
       "type": "object", "additionalProperties": false, "required": ["revision_id", "revision_version", "fencing_token", "storyboard_task_id", "direction_index", "provider"],
-      "properties": { "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "storyboard_task_id": { "$ref": "#/$defs/Id" }, "direction_index": { "type": "integer", "minimum": 0, "maximum": 2 }, "provider": { "$ref": "#/$defs/ProviderSelection" } }
+      "properties": { "revision_id": { "$ref": "#/$defs/Id" }, "revision_version": { "$ref": "#/$defs/Version" }, "fencing_token": { "$ref": "#/$defs/Version" }, "storyboard_task_id": { "$ref": "#/$defs/Id" }, "direction_index": { "type": "integer", "minimum": 0, "maximum": 2 }, "image_asset_id": { "$ref": "#/$defs/Id" }, "provider": { "$ref": "#/$defs/ProviderSelection" } }
     },
     "TaskSuccessEffect": {
       "oneOf": [

@@ -173,6 +173,25 @@ export class MediaWorker {
     return await this.jobs.publicJob(jobId);
   }
 
+  // This is a trusted Control Plane handoff, not a public job projection.
+  // It exposes only the receipt facts that were committed after validation.
+  async getControlPlaneCompletion(jobId) {
+    const job = await this.#requiredJob(jobId);
+    if (job.state !== "succeeded" || !job.persistedOutput || !job.result) return null;
+    const asset = Array.isArray(job.result.assets) ? job.result.assets[0] : null;
+    if (!asset || typeof asset.mime_type !== "string" || !Number.isInteger(asset.byte_size)) return null;
+    return {
+      result: structuredClone(job.result),
+      receipt: {
+        object_key: job.persistedOutput.objectKey,
+        sha256: job.persistedOutput.sha256,
+        mime_type: asset.mime_type,
+        byte_size: asset.byte_size,
+        access: job.persistedOutput.access
+      }
+    };
+  }
+
   async run(jobId, { message = null, signal = null } = {}) {
     const leaseContext = message ? queueLeaseContext(message) : null;
     let job = await this.#requiredJob(jobId);

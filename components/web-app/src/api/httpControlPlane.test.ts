@@ -103,6 +103,31 @@ describe("createHttpControlPlane", () => {
     expect(calls.filter((call) => call.includes("/revisions") && call.startsWith("POST"))).toHaveLength(0);
   });
 
+  it("creates one fenced candidate-video task and renders only the selected ready MP4 candidate", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const current = { ...project, current_revision: { revision_id: revision.id, revision_version: 1, fencing_token: 2 } };
+    const storyboardTask = { id: "task-storyboard", project_id: project.id, revision_id: revision.id, type: "generation" as const, operation: "storyboard_generation" as const, state: "succeeded" as const, updated_at: project.created_at };
+    const selectedVideo = { id: "candidate-1", project_id: project.id, kind: "video", status: "ready", content_type: "video/mp4", byte_size: 4096, created_at: project.created_at };
+    const fetchImpl = workspaceFetch((url, init) => {
+      calls.push({ url, method: init.method ?? "GET", body: typeof init.body === "string" ? init.body : undefined });
+      if (url.endsWith("/projects") && !init.method) return json({ items: [current] });
+      if (url.endsWith("/assets")) return json({ items: [selectedVideo, { ...selectedVideo, id: "unselected-image", kind: "image" }] });
+      if (url.endsWith("/tasks") && !init.method) return json({ items: [storyboardTask] });
+      if (url.endsWith("/generation-capabilities")) return json({ items: [{ provider: "synthetic", capabilities: [{ kind: "video", models: ["agnes-video"], operations: ["submit"] }] }] });
+      if (url.endsWith("/candidate-generations") && init.method === "POST") return json({ id: "task-candidate", project_id: project.id, revision_id: revision.id, type: "generation", operation: "candidate_generation", state: "queued", updated_at: project.created_at }, 202);
+      if (url.endsWith("/tasks") && init.method === "POST") return json({ id: "task-new-render", project_id: project.id, revision_id: revision.id, type: "render", state: "queued", updated_at: project.created_at }, 202);
+      return undefined;
+    });
+    const api = createHttpControlPlane({ baseUrl: "https://control-plane.invalid", workspaceId: "workspace-1", getAccessToken: () => "synthetic-token", fetchImpl });
+    await api.loadWorkspace();
+    await api.startCandidateGeneration("candidate-1");
+    await api.startRender("candidate-1");
+    const candidateRequest = calls.find((call) => call.url.endsWith("/candidate-generations"));
+    expect(JSON.parse(candidateRequest?.body ?? "{}")).toEqual({ revision_id: revision.id, revision_version: 1, fencing_token: 2, storyboard_task_id: storyboardTask.id, direction_index: 0, provider: { provider: "synthetic", model: "agnes-video" } });
+    const renderRequest = calls.find((call) => call.url.endsWith("/tasks") && call.method === "POST");
+    expect(JSON.parse(renderRequest?.body ?? "{}")).toMatchObject({ input: { source_asset_id: selectedVideo.id, profile: "vertical" } });
+  });
+
   it("keeps only exports that belong to the current project's revisions", async () => {
     const fetchImpl = workspaceFetch((url) => {
       if (url.endsWith("/exports")) return json({ items: [

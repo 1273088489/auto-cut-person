@@ -14,7 +14,7 @@ import {
 
 const PUBLIC_ERROR_CODES = new Set(SANITIZER_POLICY.public_error_codes);
 const TASK_DETAIL_FIELDS = new Set(["code", "message", "retryable", "stage", "percent", "operation", "attempt", "provider_status", "request_id"]);
-const DEFAULT_GENERATION_CAPABILITIES = [{ provider: "deepseek", capabilities: [{ kind: "llm", models: ["deepseek-v4-flash"], operations: ["submit", "status", "result"], features: ["text_only", "structured_json", "non_streaming"], limits: { text_only: true, streaming: false } }] }, { provider: "agnes", capabilities: [{ kind: "video", models: ["agnes-video-v2.0"], operations: ["submit", "status", "result"], features: ["text_to_video", "polling_only"], limits: { polling_only: true } }] }];
+const DEFAULT_GENERATION_CAPABILITIES = [{ provider: "deepseek", capabilities: [{ kind: "llm", models: ["deepseek-v4-flash"], operations: ["submit", "status", "result"], features: ["text_only", "structured_json", "non_streaming"], limits: { text_only: true, streaming: false } }] }, { provider: "agnes", capabilities: [{ kind: "video", models: ["agnes-video-v2.0"], operations: ["submit", "status", "result"], features: ["text_to_video", "image_to_video", "polling_only"], limits: { polling_only: true } }] }];
 
 export class ControlPlaneError extends Error {
   constructor(message, code, publicCode = "INTERNAL_ERROR") {
@@ -249,7 +249,7 @@ export class ControlPlane {
     });
   }
 
-  createGenerationTask(actor, { workspaceId, projectId, operation, revisionId, revisionVersion, fencingToken, provider, storyboardTaskId = null, directionIndex = null, idempotencyKey } = {}) {
+  createGenerationTask(actor, { workspaceId, projectId, operation, revisionId, revisionVersion, fencingToken, provider, storyboardTaskId = null, directionIndex = null, imageAssetId = null, idempotencyKey } = {}) {
     const workspace = required(workspaceId, "workspaceId");
     this._workspace(actor, workspace);
     if (!['description_suggestion', 'storyboard_generation', 'candidate_generation'].includes(operation)) throw new ValidationError("operation is invalid");
@@ -261,9 +261,16 @@ export class ControlPlane {
     if (!this.generationCapabilities.some((declaration) => declaration.provider === provider.provider && declaration.capabilities.some((capability) => capability.kind === (operation === "candidate_generation" ? "video" : "llm") && capability.models.includes(provider.model) && capability.operations.includes("submit")))) throw new ConflictError("provider capability is not declared", "UNSUPPORTED_CAPABILITY");
     const storyboardTask = storyboardTaskId === null ? null : this.tasks.get(storyboardTaskId);
     if (operation === 'candidate_generation' && (!storyboardTask || storyboardTask.workspaceId !== workspace || storyboardTask.operation !== 'storyboard_generation' || storyboardTask.status !== 'succeeded' || !Number.isInteger(directionIndex) || directionIndex < 0 || directionIndex > 2)) throw new ValidationError("candidate input is invalid");
+    const imageAsset = imageAssetId === null ? null : this.assets.get(required(imageAssetId, "imageAssetId"));
+    if (imageAsset && !isVerifiedPrivateImage(imageAsset, workspace, project.id)) throw new ValidationError("candidate image asset is invalid");
+    const direction = operation === "candidate_generation" ? storyboardTask.effect?.storyboard?.directions?.[directionIndex] ?? null : null;
+    const providerRequest = operation === "candidate_generation" ? {
+      provider: provider.provider, model: provider.model, kind: "video", prompt: direction?.summary ?? "", duration_seconds: 5,
+      ...(imageAsset ? { image_asset_id: imageAsset.id } : {})
+    } : { provider: provider.provider, model: provider.model, kind: "text" };
     return this.createTask(actor, { workspaceId: workspace, projectId: project.id, revisionId: revision.id, type: 'generation', idempotencyKey,
-      input: { operation, provider: { provider: provider.provider, model: provider.model }, storyboardTaskId, directionIndex },
-      generation: { operation, revisionVersion, fencingToken, storyboardTaskId, directionIndex } });
+      input: { operation, provider: { provider: provider.provider, model: provider.model }, providerRequest, storyboardTaskId, directionIndex, imageAssetId: imageAsset?.id ?? null, direction },
+      generation: { operation, revisionVersion, fencingToken, storyboardTaskId, directionIndex, imageAssetId: imageAsset?.id ?? null } });
   }
 
   getProject(actor, projectId) {
@@ -543,7 +550,7 @@ export class ControlPlane {
       const sourceAssetId = input?.source_asset_id ?? input?.asset_id;
       if (typeof sourceAssetId !== "string") throw new ValidationError("render tasks require source_asset_id");
       const source = this.assets.get(sourceAssetId);
-      if (!source || source.workspaceId !== workspaceId || source.projectId !== projectId || source.status !== "ready") throw new ConflictError("render source asset is not ready", "INVALID_REQUEST");
+      if (!isPermittedRenderSource(this, source, { workspaceId, projectId, revisionId })) throw new ConflictError("render source asset is not verified", "INVALID_REQUEST");
       if (input.profile !== "vertical") throw new ValidationError("render profile must be vertical");
     }
     if (type === "render" && revisionId !== null && !this._isCurrentRevision(this.revisions.get(revisionId))) {
@@ -697,7 +704,13 @@ export class ControlPlane {
     task.leaseToken = (task.leaseToken ?? 0) + 1;
     task.leaseExpiresAt = new Date(new Date(this.clock()).getTime() + leaseSeconds * 1000).toISOString();
     task.updatedAt = this.clock();
-    return { ...taskForApi(task), leaseOwner: worker, leaseToken: String(task.leaseToken), leaseExpiresAt: task.leaseExpiresAt };
+    const lease = { ...taskForApi(task), leaseOwner: worker, leaseToken: String(task.leaseToken), leaseExpiresAt: task.leaseExpiresAt };
+    if (task.operation === "candidate_generation" && task.input.imageAssetId) {
+      const image = this.assets.get(task.input.imageAssetId);
+      lease.input.providerRequest.image = this.signObjectUrl({ assetId: image.id, objectKey: image.objectKey, purpose: "generation-input", expiresAt: expiresOneHourAfter(this.clock()) });
+      delete lease.input.providerRequest.image_asset_id;
+    }
+    return lease;
   }
 
   completeTaskLease({ workspaceId, taskId, workerId, leaseToken, state, result = null, error = null } = {}) {
@@ -706,6 +719,7 @@ export class ControlPlane {
     if (!task || task.workspaceId !== workspace || task.status !== "in_progress" || task.leaseOwner !== required(workerId, "workerId") || String(task.leaseToken) !== String(leaseToken) || Date.parse(task.leaseExpiresAt) <= Date.parse(this.clock())) throw new ConflictError("task lease is stale", "INVALID_STATE_TRANSITION");
     if (!TERMINAL_TASK_STATES.has(state)) throw new ValidationError("lease completion requires a terminal state");
     let effect = null;
+    let candidateReceiptRecord = null;
     if (state === "succeeded" && task.operation) {
       effect = memoryGenerationEffect(task, result);
       const project = this.projects.get(task.projectId);
@@ -713,15 +727,21 @@ export class ControlPlane {
       if (effect.kind === "candidate_asset") {
         const assetId = `asset_${this.idFactory()}`;
         const receiptId = `candidate_receipt_${this.idFactory()}`;
-        this.assets.set(assetId, { id: assetId, workspaceId: workspace, projectId: task.projectId, kind: "video", metadata: { candidate: clone(effect._candidate) }, status: "ready", contentType: null, byteSize: null, createdAt: this.clock() });
+        const candidateReceipt = privateCandidateReceipt(result.receipt, workspace);
+        this.assets.set(assetId, { id: assetId, workspaceId: workspace, projectId: task.projectId, kind: "video", objectKey: candidateReceipt.objectKey, metadata: { candidate: clone(effect._candidate), media: candidateReceipt.media }, status: "ready", contentType: candidateReceipt.contentType, byteSize: candidateReceipt.byteSize, etag: candidateReceipt.etag, createdAt: this.clock() });
         effect = { kind: "candidate_asset", candidate_asset_id: assetId, receipt_id: receiptId, revision_id: null, revision_version: project.version, fencing_token: project.version + 1, storyboard_task_id: task.storyboardTaskId, direction_index: task.directionIndex };
-        this.candidateReceipts.push({ id: receiptId, workspaceId: workspace, taskId: task.id, assetId, storyboardTaskId: task.storyboardTaskId, directionIndex: task.directionIndex, receipt: clone(result.receipt) });
+        candidateReceiptRecord = { id: receiptId, workspaceId: workspace, taskId: task.id, assetId, storyboardTaskId: task.storyboardTaskId, directionIndex: task.directionIndex, receipt: clone(result.receipt) };
       }
+      const manifest = memoryGenerationManifest(effect);
       const revision = { id: `revision_${this.idFactory()}`, workspaceId: workspace, projectId: task.projectId,
         version: [...this.revisions.values()].filter((value) => value.projectId === task.projectId).length + 1,
-        manifest: memoryGenerationManifest(effect), createdAt: this.clock() };
+        manifest, projection: workflowProjection(manifest), createdAt: this.clock() };
       this.revisions.set(revision.id, revision);
-      if (effect?.kind === "candidate_asset") effect.revision_id = revision.id;
+      if (effect?.kind === "candidate_asset") {
+        effect.revision_id = revision.id;
+        candidateReceiptRecord.revisionId = revision.id;
+        this.candidateReceipts.push(candidateReceiptRecord);
+      }
       project.version += 1;
       project.currentRevision = { revisionId: revision.id, revisionVersion: revision.version, fencingToken: project.version };
     }
@@ -1035,7 +1055,7 @@ function memoryGenerationEffect(task, result) {
 
 function memoryGenerationManifest(effect) {
   if (effect.kind === "description_suggestion") return { description_suggestion: effect.suggestion };
-  if (effect.kind === "candidate_asset") return { projection: { scenes: [], candidates: [{ id: effect.candidate_asset_id, name: "candidate", summary: "", duration: "", mood: "" }] } };
+  if (effect.kind === "candidate_asset") return { projection: { scenes: [], candidates: [{ id: effect.candidate_asset_id, name: "candidate", summary: "", duration: "", mood: "" }], selectedCandidateId: effect.candidate_asset_id } };
   return { projection: { scenes: effect.storyboard.scenes.map((scene, index) => ({ id: `scene-${index + 1}`, purpose: scene.purpose, duration: `${scene.duration_seconds}s`, visual: scene.visual, narration: scene.narration })), candidates: effect.storyboard.directions.map((direction, index) => ({ id: `direction-${index + 1}`, name: direction.label, summary: direction.summary, duration: "", mood: direction.mood })) } };
 }
 
@@ -1083,6 +1103,41 @@ function mediaProjection(controlPlane, asset) {
     durationMs,
     captions
   };
+}
+
+function isVerifiedPrivateImage(asset, workspaceId, projectId) {
+  return Boolean(asset && asset.workspaceId === workspaceId && asset.projectId === projectId &&
+    asset.kind === "image" && asset.status === "ready" && isPrivateObjectKey(asset.objectKey, workspaceId) &&
+    typeof asset.contentType === "string" && /^image\/[a-z0-9.+-]+$/i.test(asset.contentType));
+}
+
+function isPermittedRenderSource(controlPlane, asset, { workspaceId, projectId, revisionId }) {
+  if (!asset || asset.workspaceId !== workspaceId || asset.projectId !== projectId || asset.kind !== "video" ||
+      asset.status !== "ready" || !isPrivateObjectKey(asset.objectKey, workspaceId) ||
+      asset.contentType !== "video/mp4" || !Number.isInteger(asset.byteSize) || asset.byteSize < 1) return false;
+  const candidateReceipt = controlPlane.candidateReceipts.find((receipt) => receipt.workspaceId === workspaceId && receipt.assetId === asset.id);
+  if (!candidateReceipt) return true;
+  const revision = controlPlane.revisions.get(revisionId);
+  return candidateReceipt.revisionId === revisionId && workflowProjection(revision?.manifest)?.selectedCandidateId === asset.id;
+}
+
+function isPrivateObjectKey(value, workspaceId) {
+  return typeof value === "string" && value.startsWith(`private/${workspaceId}/`) && !value.includes("?") && !value.includes("://");
+}
+
+function privateCandidateReceipt(receipt, workspaceId) {
+  if (!isPlainObject(receipt)) throw new ValidationError("candidate receipt is invalid");
+  const objectKey = receipt.object_key ?? receipt.objectKey;
+  const contentType = receipt.mime_type ?? receipt.content_type ?? receipt.contentType;
+  const byteSize = receipt.byte_size ?? receipt.byteSize;
+  const sha256 = receipt.sha256;
+  const access = receipt.access;
+  if (!isPrivateObjectKey(objectKey, workspaceId) || contentType !== "video/mp4" || !Number.isInteger(byteSize) || byteSize < 1 ||
+      typeof sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(sha256) || access !== "private") {
+    throw new ValidationError("candidate receipt is invalid");
+  }
+  const media = isPlainObject(receipt.media) ? receipt.media : {};
+  return { objectKey, contentType, byteSize, etag: typeof receipt.etag === "string" ? redactString(receipt.etag, 512) : null, media };
 }
 
 function assetForApi(controlPlane, asset) {

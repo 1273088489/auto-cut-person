@@ -128,6 +128,7 @@ export interface ControlPlaneApi {
   updateProject(input: Omit<ProjectInput, "name">): Promise<Project>;
   startDescriptionSuggestion(): Promise<GenerationTask>;
   startStoryboardGeneration(): Promise<GenerationTask>;
+  startCandidateGeneration(directionId: string): Promise<GenerationTask>;
   uploadAssets(files: File[]): Promise<Asset[]>;
   saveStoryboard(scenes: StoryboardScene[]): Promise<StoryboardScene[]>;
   selectCandidate(candidateId: string): Promise<string>;

@@ -8,6 +8,8 @@ import pg from "pg";
 import { createHttpService } from "../src/http.js";
 import { ApprovalRequiredError, IdempotencyConflictError, ResourceNotFoundError, StaleRevisionError, UnauthorizedError } from "../src/index.js";
 import { PostgresControlPlane } from "../src/postgres.js";
+import { S3ObjectStore } from "../src/object-store.js";
+import { InMemoryJobStore, MediaWorker, S3CompatibleHttpClient, S3PrivateObjectStore } from "../../media-worker/src/index.js";
 
 const { Pool } = pg;
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -15,6 +17,10 @@ if (!databaseUrl) throw new Error("TEST_DATABASE_URL is required for PostgreSQL 
 
 const migrationsPath = resolve(dirname(fileURLToPath(import.meta.url)), "../migrations");
 const owner = { userId: "owner" };
+const s3Endpoint = process.env.TEST_S3_ENDPOINT;
+const s3Bucket = process.env.TEST_S3_BUCKET;
+const s3AccessKey = process.env.TEST_S3_ACCESS_KEY;
+const s3SecretKey = process.env.TEST_S3_SECRET_KEY;
 
 test("migrations serialize startup and upgrade legacy task state", async () => {
   await withDatabase(async (url) => {
@@ -211,6 +217,7 @@ test("durable workflow survives restart and enforces idempotency, fencing, deadl
       workspaceId: workspace.id,
       projectId: primaryProject.id,
       kind: "video",
+      objectKey: `private/${workspace.id}/source/durable-upload.mp4`,
       uploadIntent: { contentType: "video/mp4", byteSize: 4096 },
       metadata: {
         media: {
@@ -625,7 +632,9 @@ test("fenced storyboard completion atomically publishes one revision and rejects
       const fencedProject = await adapter.getProject(owner, project.id);
       const candidate = await adapter.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "candidate_generation", revisionId: fencedProject.currentRevision.revisionId, revisionVersion: fencedProject.currentRevision.revisionVersion, fencingToken: fencedProject.currentRevision.fencingToken, provider: { provider: "agnes", model: "agnes-video-v2.0" }, storyboardTaskId: task.id, directionIndex: 1, idempotencyKey: "candidate-task-key" });
       const candidateLease = await adapter.claimTask({ workspaceId: workspace.id, workerId: "generation-worker", taskType: "generation", workerScope: true });
-      const candidateResult = { candidate: { name: "Candidate", summary: "Synthetic", duration: "5s", mood: "calm" }, receipt: { validation: "synthetic" } };
+      const candidateResult = { candidate: { name: "Candidate", summary: "Synthetic", duration: "5s", mood: "calm" }, receipt: {
+        object_key: `private/${workspace.id}/provider-result/synthetic-candidate.mp4`, sha256: "a".repeat(64), mime_type: "video/mp4", byte_size: 1024, access: "private"
+      } };
       const candidateAttempts = await Promise.allSettled([0, 1].map(() => adapter.completeTaskLease({ workspaceId: workspace.id, taskId: candidate.id, workerId: "generation-worker", leaseToken: candidateLease.leaseToken, state: "succeeded", result: candidateResult })));
       assert.equal(candidateAttempts.filter((attempt) => attempt.status === "fulfilled").length, 1);
       const candidateCompleted = candidateAttempts.find((attempt) => attempt.status === "fulfilled").value;
@@ -643,10 +652,43 @@ test("fenced storyboard completion atomically publishes one revision and rejects
       assert.equal((await restarted.pool.query("SELECT count(*)::integer AS count FROM candidate_receipts WHERE task_id = $1", [candidate.id])).rows[0].count, 1);
       const recoveredRevisions = await restarted.listRevisions(owner, workspace.id, project.id);
       assert.equal(recoveredRevisions[0].projection.candidates.length, 1);
+      assert.equal(recoveredRevisions[0].projection.selectedCandidateId, recoveredCandidate.effect.candidate_asset_id);
       await restarted.close();
     } finally {
       await adapter.close();
     }
+  });
+});
+
+test("actual Worker private receipt completes a fenced candidate lease through MinIO", { skip: !s3Endpoint || !s3Bucket || !s3AccessKey || !s3SecretKey }, async () => {
+  await withDatabase(async (url) => {
+    const objectStore = new S3ObjectStore({ endpoint: s3Endpoint, publicEndpoint: s3Endpoint, bucket: s3Bucket, accessKey: s3AccessKey, secretKey: s3SecretKey });
+    const adapter = new PostgresControlPlane({ connection: url, objectStore });
+    await adapter.start();
+    try {
+      const workspace = await adapter.createWorkspace(owner, { name: "Worker handoff", idempotencyKey: "worker-handoff-workspace" });
+      const project = await adapter.createProject(owner, { workspaceId: workspace.id, name: "Worker handoff", idempotencyKey: "worker-handoff-project" });
+      const source = await adapter.createRevision(owner, { workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "worker-handoff-revision" });
+      await adapter.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: "worker-handoff", role: "worker" });
+      const storyboard = await adapter.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "storyboard_generation", revisionId: source.id, revisionVersion: source.version, fencingToken: (await adapter.getProject(owner, project.id)).version, provider: { provider: "deepseek", model: "deepseek-v4-flash" }, idempotencyKey: "worker-handoff-storyboard" });
+      const storyboardLease = await adapter.claimTask({ workspaceId: workspace.id, workerId: "worker-handoff", taskType: "generation", workerScope: true });
+      await adapter.completeTaskLease({ workspaceId: workspace.id, taskId: storyboard.id, workerId: "worker-handoff", leaseToken: storyboardLease.leaseToken, state: "succeeded", result: { scenes: Array.from({ length: 4 }, () => ({ purpose: "purpose", duration_seconds: 5, visual: "visual", narration: "narration" })), directions: Array.from({ length: 3 }, (_item, index) => ({ label: `direction ${index}`, summary: "synthetic", mood: "calm" })) } });
+      const fence = await adapter.getProject(owner, project.id);
+      const candidate = await adapter.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "candidate_generation", revisionId: fence.currentRevision.revisionId, revisionVersion: fence.currentRevision.revisionVersion, fencingToken: fence.currentRevision.fencingToken, provider: { provider: "agnes", model: "agnes-video-v2.0" }, storyboardTaskId: storyboard.id, directionIndex: 1, idempotencyKey: "worker-handoff-candidate" });
+      const lease = await adapter.claimTask({ workspaceId: workspace.id, workerId: "worker-handoff", taskType: "generation", workerScope: true });
+      const client = new S3CompatibleHttpClient({ endpoint: s3Endpoint, accessKey: s3AccessKey, secretKey: s3SecretKey, allowInsecureHttp: true });
+      const worker = new MediaWorker({ provider: { async submit() { return { externalJobId: "synthetic-task", taskId: "synthetic-task", videoId: "synthetic-video" }; }, async status() { return { state: "completed" }; }, async result() { return { temporaryUrl: "https://provider.invalid/result.mp4", mimeType: "video/mp4" }; }, async cancel() { return { state: "cancelled" }; }, async verifyWebhook() { throw new Error("not used"); } }, jobs: new InMemoryJobStore(), downloader: { async download() { return { body: Buffer.from("0000ftypisomsynthetic-mp4"), contentType: "video/mp4" }; } }, objectStore: new S3PrivateObjectStore({ client, bucket: s3Bucket }), output: { requireMediaValidation: false }, poll: { initialMs: 1, jitter: 0 } });
+      const job = await worker.submit({ ...lease.input.providerRequest, request_id: candidate.id, workspace_id: workspace.id, idempotency_key: `control-task:${candidate.id}` });
+      await worker.run(job.job_id);
+      const completion = await worker.getControlPlaneCompletion(job.job_id);
+      assert.ok(completion?.receipt);
+      const completed = await adapter.completeTaskLease({ workspaceId: workspace.id, taskId: candidate.id, workerId: "worker-handoff", leaseToken: lease.leaseToken, state: "succeeded", result: { candidate: { name: "direction 1", summary: "synthetic", duration: "", mood: "calm" }, receipt: completion.receipt } });
+      const revision = (await adapter.listRevisions(owner, workspace.id, project.id))[0];
+      assert.equal(completed.effect.kind, "candidate_asset");
+      assert.equal(revision.projection.selectedCandidateId, completed.effect.candidate_asset_id);
+      assert.equal((await adapter.pool.query("SELECT count(*)::integer AS count FROM candidate_receipts WHERE task_id = $1", [candidate.id])).rows[0].count, 1);
+      assert.equal(Object.hasOwn((await adapter.getTask(owner, candidate.id)), "receipt"), false);
+    } finally { await adapter.close(); }
   });
 });
 

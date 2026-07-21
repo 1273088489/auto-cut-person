@@ -329,6 +329,24 @@ test("a persisted receipt completes the job without downloading an expired URL a
   assert.equal(downloads, 0);
 });
 
+test("trusted Control Plane completion exposes only a committed private receipt", async () => {
+  const worker = makeWorker({
+    provider: providerStub({ async status() { return { state: "completed" }; } })
+  });
+  const submitted = await worker.submit(request);
+  await worker.run(submitted.job_id);
+
+  const publicJob = await worker.get(submitted.job_id);
+  const completion = await worker.getControlPlaneCompletion(submitted.job_id);
+  assert.equal(publicJob.persistedOutput, undefined);
+  assert.equal(completion.result.kind, "video");
+  assert.equal(completion.receipt.access, "private");
+  assert.equal(completion.receipt.mime_type, "video/mp4");
+  assert.equal(completion.receipt.byte_size > 0, true);
+  assert.match(completion.receipt.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(Object.hasOwn(completion.receipt, "temporaryUrl"), false);
+});
+
 test("an asynchronous receipt miss still downloads and persists the result", async () => {
   let downloads = 0;
   const worker = makeWorker({

@@ -430,16 +430,20 @@ function StoryboardView({ scenes, generationTasks, onSave, onGenerate }: { scene
   );
 }
 
-function CandidatesView({ candidates, selectedId, onSelect, onNavigate }: {
+function CandidatesView({ candidates, selectedId, generationTasks, onSelect, onGenerate, onNavigate }: {
   candidates: Candidate[];
   selectedId: string | null;
+  generationTasks: WorkspaceData["generationTasks"];
   onSelect: (id: string) => Promise<void>;
+  onGenerate: (id: string) => Promise<void>;
   onNavigate: (view: ViewId) => void;
 }) {
   const [value, setValue] = useState(selectedId ?? "");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const candidateTask = generationTasks.find((task) => task.operation === "candidate_generation");
+  const isGeneratedVideo = Boolean(selectedId && candidates.some((candidate) => candidate.id === selectedId) && candidateTask?.state === "succeeded");
   useEffect(() => { if (!saving) setValue(selectedId ?? ""); }, [selectedId, saving]);
 
   async function confirm() {
@@ -452,6 +456,21 @@ function CandidatesView({ candidates, selectedId, onSelect, onNavigate }: {
       setMessage("候选方案已确认");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "候选方案未能确认，请重试");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function generate() {
+    if (!value) return;
+    setSaving(true);
+    setMessage("");
+    setError("");
+    try {
+      await onGenerate(value);
+      setMessage("候选视频已提交生成");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "候选视频未能启动，请重试");
     } finally {
       setSaving(false);
     }
@@ -482,7 +501,11 @@ function CandidatesView({ candidates, selectedId, onSelect, onNavigate }: {
               {saving ? <LoaderCircle className="spin" aria-hidden="true" /> : <Check aria-hidden="true" />}
               {saving ? "正在确认…" : selectedId === value ? "已确认此方案" : "确认候选方案"}
             </button>
-            {selectedId && <button className="button secondary" type="button" onClick={() => onNavigate("render")}>前往渲染<ArrowRight aria-hidden="true" /></button>}
+            <button className="button secondary" type="button" disabled={!value || saving || candidateTask?.state === "queued" || candidateTask?.state === "in_progress"} onClick={() => void generate()}>
+              {saving ? <LoaderCircle className="spin" aria-hidden="true" /> : <Film aria-hidden="true" />}
+              {candidateTask?.state === "queued" || candidateTask?.state === "in_progress" ? `候选视频${statusLabel(candidateTask.state)}` : "生成候选视频"}
+            </button>
+            {isGeneratedVideo && <button className="button secondary" type="button" onClick={() => onNavigate("render")}>前往渲染<ArrowRight aria-hidden="true" /></button>}
           </div>
         </fieldset>
       )}
@@ -894,7 +917,7 @@ export function App({ api }: AppProps) {
           {activeView === "project" && <ProjectView data={data} onNavigate={navigate} onUpdate={(input) => mutate(async () => { await api.updateProject(input); setData(await api.refreshWorkspace()); })} onOptimize={() => mutate(async () => { await api.startDescriptionSuggestion(); setData(await api.refreshWorkspace()); })} />}
           {activeView === "assets" && <AssetsView assets={data.assets} onUpload={uploadAssets} />}
           {activeView === "storyboard" && <StoryboardView scenes={data.scenes} generationTasks={data.generationTasks} onSave={(scenes) => mutate(async () => { await api.saveStoryboard(scenes); setData(await api.refreshWorkspace()); })} onGenerate={() => mutate(async () => { await api.startStoryboardGeneration(); setData(await api.refreshWorkspace()); })} />}
-          {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData(await api.refreshWorkspace()); })} onNavigate={navigate} />}
+          {activeView === "candidates" && <CandidatesView candidates={data.candidates} selectedId={data.selectedCandidateId} generationTasks={data.generationTasks} onSelect={(id) => mutate(async () => { await api.selectCandidate(id); setData(await api.refreshWorkspace()); })} onGenerate={(id) => mutate(async () => { await api.startCandidateGeneration(id); setData(await api.refreshWorkspace()); })} onNavigate={navigate} />}
           {activeView === "render" && <RenderView render={data.render} selectedId={data.selectedCandidateId} onStart={(id) => mutate(async () => { const render = await api.startRender(id); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onRetry={() => mutate(async () => { const render = await api.retryRender(); setData((current) => ({ ...current, render, preview: null, approval: null, hasActiveTasks: true })); })} onNavigate={navigate} />}
           {activeView === "preview" && <PreviewView render={data.render} preview={data.preview} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} onReview={(decision) => mutate(async () => { const approval = await api.recordApproval(decision); setData((current) => ({ ...current, approval })); })} onNavigate={navigate} />}
           {activeView === "exports" && <ExportsView exports={data.exports} approval={syncState === "synced" ? data.approval : null} approvalStale={syncState !== "synced"} canExport={syncState === "synced" && data.render?.state === "succeeded" && Boolean(data.preview) && data.approval?.state === "approved"} onCreate={createExport} onDownload={(id) => mutate(() => api.downloadExport(id))} />}

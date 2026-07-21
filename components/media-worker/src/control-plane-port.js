@@ -177,11 +177,14 @@ export class ControlPlaneTaskRuntime {
       }
       if (active.leaseLost || !this.accepting || controller.signal.aborted) return;
       const state = terminalState(job.state);
+      const completion = state === "succeeded" && typeof this.worker.getControlPlaneCompletion === "function"
+        ? await this.worker.getControlPlaneCompletion(job.job_id)
+        : null;
       try {
         await this.controlPlaneTasks.completeTaskLease({
           ...lease,
           state,
-          ...(state === "succeeded" ? { result: job.result ?? null } : { error: job.error ?? null })
+          ...(state === "succeeded" ? { result: controlPlaneResult(task, job, completion) } : { error: job.error ?? null })
         });
       } catch (error) {
         if (error?.retryable !== true) throw error;
@@ -247,6 +250,21 @@ function taskRequest(task) {
 function terminalState(state) {
   if (["succeeded", "failed", "cancelled", "expired"].includes(state)) return state;
   throw new Error("Worker did not reach a terminal state");
+}
+
+function controlPlaneResult(task, job, completion) {
+  if (task?.operation !== "candidate_generation") return job.result ?? null;
+  if (!completion?.receipt) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Candidate completion has no private receipt");
+  const direction = task.input?.direction ?? {};
+  return {
+    candidate: {
+      name: typeof direction.label === "string" && direction.label ? direction.label : "candidate",
+      summary: typeof direction.summary === "string" && direction.summary ? direction.summary : "Generated candidate",
+      duration: typeof direction.duration === "string" ? direction.duration : "",
+      mood: typeof direction.mood === "string" && direction.mood ? direction.mood : "generated"
+    },
+    receipt: completion.receipt
+  };
 }
 
 async function abortableDelay(ms, signal) {

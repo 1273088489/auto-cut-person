@@ -133,6 +133,16 @@ export function createMockControlPlane(options: MockOptions = {}): ControlPlaneA
       data.candidates = clone(candidates);
       return clone(task);
     },
+    async startCandidateGeneration(directionId) {
+      await pause(delay);
+      if (!data.candidates.some((candidate) => candidate.id === directionId)) throw new ControlPlaneApiError("请先选择一个分镜方向", "request");
+      const storyboard = data.generationTasks.find((task) => task.operation === "storyboard_generation" && task.state === "succeeded");
+      if (!storyboard) throw new ControlPlaneApiError("请先完成分镜生成", "request");
+      const task = { id: `task-candidate-${Date.now()}`, operation: "candidate_generation" as const, state: "queued" as const, detail: "候选视频已加入生成队列", updatedAt: new Date().toISOString() };
+      data.generationTasks = [task, ...data.generationTasks];
+      data.hasActiveTasks = true;
+      return clone(task);
+    },
     async uploadAssets(files: File[]) {
       await pause(delay);
       const uploaded: Asset[] = files.map((file, index) => ({

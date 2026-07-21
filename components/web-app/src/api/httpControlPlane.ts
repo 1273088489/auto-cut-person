@@ -323,6 +323,27 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     return mapped;
   }
 
+  async function startCandidateGeneration(directionId: string): Promise<GenerationTask> {
+    if (!state.project?.currentRevision) throw new ControlPlaneApiError("请先保存完整项目资料", "request");
+    const directionIndex = state.candidates.findIndex((candidate) => candidate.id === directionId);
+    if (directionIndex < 0 || directionIndex > 2) throw new ControlPlaneApiError("请先选择一个分镜方向", "request");
+    const storyboardTask = state.generationTasks.find((task) => task.operation === "storyboard_generation" && task.state === "succeeded");
+    if (!storyboardTask) throw new ControlPlaneApiError("请先完成分镜生成", "request");
+    const capabilities = await request<{ items: HttpCapability[] }>(path("/generation-capabilities"));
+    const capability = capabilities.items.flatMap((entry) => entry.capabilities.map((item) => ({ provider: entry.provider, ...item })))
+      .find((item) => item.kind === "video" && item.operations.includes("submit") && item.models.length > 0);
+    if (!capability) throw new ControlPlaneApiError("当前工作区没有可用的视频生成能力", "request");
+    const fence = state.project.currentRevision;
+    const task = await request<HttpTask>(path(`/projects/${encodeURIComponent(state.project.id)}/candidate-generations`), {
+      method: "POST",
+      body: JSON.stringify({ revision_id: fence.revisionId, revision_version: fence.revisionVersion, fencing_token: fence.fencingToken,
+        storyboard_task_id: storyboardTask.id, direction_index: directionIndex, provider: { provider: capability.provider, model: capability.models[0] } })
+    }, true);
+    const mapped = toGenerationTask(task);
+    state.generationTasks = [mapped, ...state.generationTasks.filter((item) => item.id !== mapped.id)];
+    return mapped;
+  }
+
   const api: ControlPlaneApi = {
     loadWorkspace,
     refreshWorkspace: loadWorkspace,
@@ -354,6 +375,7 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     },
     async startDescriptionSuggestion() { return startGeneration("description-suggestions"); },
     async startStoryboardGeneration() { return startGeneration("storyboard-generations"); },
+    startCandidateGeneration,
     async uploadAssets(files) {
       if (!state.project) throw new ControlPlaneApiError("请先创建项目", "request");
       const uploaded: Asset[] = [];
@@ -392,9 +414,11 @@ export function createHttpControlPlane(options: HttpControlPlaneOptions): Contro
     async startRender(candidateId) {
       if (state.selected !== candidateId) throw new ControlPlaneApiError("请先确认候选方案", "request");
       const revision = state.revision ?? await createRevision();
-      const readySource = [...(await request<{ items: HttpAsset[] }>(path("/assets"))).items]
-        .find((asset) => asset.project_id === state.project?.id && asset.status === "ready" && ["video", "image"].includes(asset.kind));
-      if (!readySource) throw new ControlPlaneApiError("请先上传并确认可用素材", "request");
+      const selectedSourceId = revision.projection?.selected_candidate_id;
+      if (!selectedSourceId || selectedSourceId !== candidateId) throw new ControlPlaneApiError("请等待候选视频生成完成并确认", "request");
+      const readySource = (await request<{ items: HttpAsset[] }>(path("/assets"))).items
+        .find((asset) => asset.id === selectedSourceId && asset.project_id === state.project?.id && asset.kind === "video" && asset.status === "ready" && asset.content_type === "video/mp4" && (asset.byte_size ?? 0) > 0);
+      if (!readySource) throw new ControlPlaneApiError("已选候选视频尚未就绪", "request");
       const task = await request<HttpTask>(path("/tasks"), { method: "POST", body: JSON.stringify({ type: "render", project_id: state.project?.id, revision_id: revision.id, input: { source_asset_id: readySource.id, profile: "vertical" } }) }, true);
       return taskToRender(task);
     },

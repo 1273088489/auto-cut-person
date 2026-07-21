@@ -25,7 +25,7 @@ const FORBIDDEN_PERSISTED_KEYS = new Set([
   "headers", "providerheaders", "providerpayload", "providerresponse",
   "rawproviderresponse", "signedproviderurl", "signedurl", "resulturl"
 ]);
-const DEFAULT_GENERATION_CAPABILITIES = [{ provider: "deepseek", capabilities: [{ kind: "llm", models: ["deepseek-v4-flash"], operations: ["submit", "status", "result"], features: ["text_only", "structured_json", "non_streaming"], limits: { text_only: true, streaming: false } }] }, { provider: "agnes", capabilities: [{ kind: "video", models: ["agnes-video-v2.0"], operations: ["submit", "status", "result"], features: ["text_to_video", "polling_only"], limits: { polling_only: true } }] }];
+const DEFAULT_GENERATION_CAPABILITIES = [{ provider: "deepseek", capabilities: [{ kind: "llm", models: ["deepseek-v4-flash"], operations: ["submit", "status", "result"], features: ["text_only", "structured_json", "non_streaming"], limits: { text_only: true, streaming: false } }] }, { provider: "agnes", capabilities: [{ kind: "video", models: ["agnes-video-v2.0"], operations: ["submit", "status", "result"], features: ["text_to_video", "image_to_video", "polling_only"], limits: { polling_only: true } }] }];
 
 export function createPostgresPool(config = {}) {
   return new Pool({
@@ -321,7 +321,7 @@ export class PostgresControlPlane {
     });
   }
 
-  async createGenerationTask(actor, { workspaceId, projectId, operation, revisionId, revisionVersion, fencingToken, provider, storyboardTaskId = null, directionIndex = null, idempotencyKey } = {}) {
+  async createGenerationTask(actor, { workspaceId, projectId, operation, revisionId, revisionVersion, fencingToken, provider, storyboardTaskId = null, directionIndex = null, imageAssetId = null, idempotencyKey } = {}) {
     const workspace = required(workspaceId, "workspaceId");
     const project = required(projectId, "projectId");
     const revision = required(revisionId, "revisionId");
@@ -330,19 +330,29 @@ export class PostgresControlPlane {
     if (!isPlainObject(provider) || typeof provider.provider !== "string" || typeof provider.model !== "string") throw new ValidationError("provider is invalid");
     if (!this.generationCapabilities.some((declaration) => declaration.provider === provider.provider && declaration.capabilities.some((capability) => capability.kind === (operation === "candidate_generation" ? "video" : "llm") && capability.models.includes(provider.model) && capability.operations.includes("submit")))) throw new ConflictError("provider capability is not declared", "UNSUPPORTED_CAPABILITY");
     return this._idempotent({ tenantScope: workspace, workspaceId: workspace, operationScope: `generation.${operation}`, key: idempotencyKey,
-      input: { project, revision, revisionVersion, fencingToken, provider, storyboardTaskId, directionIndex }, resourceType: "task" }, async (client) => {
+      input: { project, revision, revisionVersion, fencingToken, provider, storyboardTaskId, directionIndex, imageAssetId }, resourceType: "task" }, async (client) => {
       await this._workspace(client, actor, workspace);
       const current = await client.query(`SELECT p.version FROM projects p JOIN revisions r ON r.workspace_id = p.workspace_id AND r.project_id = p.id
         WHERE p.workspace_id = $1 AND p.id = $2 AND r.id = $3 AND r.version = $4 FOR UPDATE OF p`, [workspace, project, revision, revisionVersion]);
       if (current.rowCount === 0) throw new ResourceNotFoundError();
       if (current.rows[0].version !== fencingToken) throw new StaleRevisionError();
+      let storyboard = null;
       if (operation === 'candidate_generation') {
-        const storyboard = await client.query("SELECT 1 FROM tasks WHERE workspace_id = $1 AND id = $2 AND operation = 'storyboard_generation' AND status = 'succeeded'", [workspace, required(storyboardTaskId, "storyboardTaskId")]);
+        storyboard = await client.query("SELECT effect FROM tasks WHERE workspace_id = $1 AND id = $2 AND operation = 'storyboard_generation' AND status = 'succeeded'", [workspace, required(storyboardTaskId, "storyboardTaskId")]);
         if (storyboard.rowCount === 0 || !Number.isInteger(directionIndex) || directionIndex < 0 || directionIndex > 2) throw new ValidationError("candidate input is invalid");
+        if (imageAssetId !== null) {
+          const image = await client.query(`SELECT 1 FROM assets WHERE workspace_id = $1 AND project_id = $2 AND id = $3
+            AND kind = 'image' AND status = 'ready' AND object_key LIKE $4 AND content_type ~ '^image/[a-z0-9.+-]+$'`, [workspace, project, required(imageAssetId, "imageAssetId"), `private/${workspace}/%`]);
+          if (image.rowCount !== 1) throw new ValidationError("candidate image asset is invalid");
+        }
       }
+      const direction = operation === "candidate_generation" ? storyboardDirection(storyboard?.rows[0]?.effect, directionIndex) : null;
+      const providerRequest = operation === "candidate_generation"
+        ? { provider: provider.provider, model: provider.model, kind: "video", prompt: direction?.summary ?? "", duration_seconds: 5, ...(imageAssetId ? { image_asset_id: imageAssetId } : {}) }
+        : { provider: provider.provider, model: provider.model, kind: "text" };
       const result = await client.query(`INSERT INTO tasks(id, workspace_id, project_id, revision_id, type, idempotency_key, timeout_seconds, deadline_at, status, status_reference, input, operation, revision_version, fencing_token)
         VALUES ($1,$2,$3,$4,'generation',$5,900,now() + interval '900 seconds','queued',$6::jsonb,$7::jsonb,$8,$9,$10) RETURNING *`,
-      [`task_${this.idFactory()}`, workspace, project, revision, idempotencyKey, JSON.stringify({ state: 'queued', source: 'control-plane', updatedAt: this.clock() }), JSON.stringify({ provider, storyboardTaskId, directionIndex }), operation, revisionVersion, fencingToken]);
+      [`task_${this.idFactory()}`, workspace, project, revision, idempotencyKey, JSON.stringify({ state: 'queued', source: 'control-plane', updatedAt: this.clock() }), JSON.stringify({ provider, providerRequest, storyboardTaskId, directionIndex, imageAssetId, direction }), operation, revisionVersion, fencingToken]);
       await this._record(client, actor, workspace, "task.created", "task", result.rows[0].id, { operation });
       return taskRow(result.rows[0]);
     });
@@ -635,10 +645,16 @@ export class PostgresControlPlane {
     if (type === "render") {
       const sourceAssetId = safeInput?.source_asset_id ?? safeInput?.asset_id;
       if (typeof sourceAssetId !== "string") throw new ValidationError("render tasks require source_asset_id");
-      const source = await this.pool.query(
-        "SELECT 1 FROM assets WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND status = 'ready'",
-        [workspace, projectId, sourceAssetId]
-      );
+      const source = await this.pool.query(`
+        SELECT 1 FROM assets a
+        WHERE a.workspace_id = $1 AND a.project_id = $2 AND a.id = $3
+          AND a.kind = 'video' AND a.status = 'ready' AND a.content_type = 'video/mp4'
+          AND a.byte_size > 0 AND a.object_key LIKE $4
+          AND (NOT EXISTS (SELECT 1 FROM candidate_receipts cr WHERE cr.workspace_id = a.workspace_id AND cr.asset_id = a.id)
+            OR EXISTS (SELECT 1 FROM candidate_receipts cr JOIN revisions r ON r.id = cr.revision_id
+              WHERE cr.workspace_id = a.workspace_id AND cr.asset_id = a.id AND cr.revision_id = $5
+                AND r.manifest #>> '{projection,selectedCandidateId}' = a.id))
+      `, [workspace, projectId, sourceAssetId, `private/${workspace}/%`, revisionId]);
       if (source.rowCount === 0) throw new ConflictError("render source asset is not ready", "INVALID_REQUEST");
       if (safeInput.profile !== "vertical") throw new ValidationError("render profile must be vertical");
     }
@@ -669,6 +685,20 @@ export class PostgresControlPlane {
         if (revision.rowCount === 0 || (projectId && projectId !== revision.rows[0].project_id)) throw new ResourceNotFoundError();
         if (type === "render" && Number(revision.rows[0].project_version) !== Number(revision.rows[0].version) + 1) throw new StaleRevisionError();
         projectId ??= revision.rows[0].project_id;
+        if (type === "render") {
+          const sourceAssetId = safeInput?.source_asset_id ?? safeInput?.asset_id;
+          const source = await client.query(`
+            SELECT 1 FROM assets a
+            WHERE a.workspace_id = $1 AND a.project_id = $2 AND a.id = $3
+              AND a.kind = 'video' AND a.status = 'ready' AND a.content_type = 'video/mp4'
+              AND a.byte_size > 0 AND a.object_key LIKE $4
+              AND (NOT EXISTS (SELECT 1 FROM candidate_receipts cr WHERE cr.workspace_id = a.workspace_id AND cr.asset_id = a.id)
+                OR EXISTS (SELECT 1 FROM candidate_receipts cr JOIN revisions r ON r.id = cr.revision_id
+                  WHERE cr.workspace_id = a.workspace_id AND cr.asset_id = a.id AND cr.revision_id = $5
+                    AND r.manifest #>> '{projection,selectedCandidateId}' = a.id))
+          `, [workspace, projectId, sourceAssetId, `private/${workspace}/%`, revisionId]);
+          if (source.rowCount !== 1) throw new ConflictError("render source asset is not verified", "INVALID_REQUEST");
+        }
       } else if (projectId !== null) {
         const project = await client.query("SELECT 1 FROM projects WHERE workspace_id = $1 AND id = $2", [workspace, projectId]);
         if (project.rowCount === 0) throw new ResourceNotFoundError();
@@ -985,6 +1015,13 @@ export class PostgresControlPlane {
       `, [...values, worker]);
       if (result.rowCount === 0) return null;
       const task = taskRow(result.rows[0]);
+      if (task.operation === "candidate_generation" && task.input?.imageAssetId) {
+        const image = await client.query(`SELECT id, object_key FROM assets WHERE workspace_id = $1 AND id = $2
+          AND kind = 'image' AND status = 'ready' AND object_key LIKE $3`, [task.workspaceId, task.input.imageAssetId, `private/${task.workspaceId}/%`]);
+        if (image.rowCount !== 1) throw new ConflictError("candidate image asset is invalid", "INVALID_REQUEST");
+        task.input.providerRequest = { ...task.input.providerRequest, image: this.signObjectUrl({ assetId: image.rows[0].id, objectKey: image.rows[0].object_key, purpose: "generation-input" }) };
+        delete task.input.providerRequest.image_asset_id;
+      }
       if (task.type === "render" && task.revisionId) {
         const descriptor = await client.query(`
           SELECT r.manifest, a.id AS source_asset_id, a.object_key AS source_object_key,
@@ -992,10 +1029,14 @@ export class PostgresControlPlane {
           FROM revisions r
           LEFT JOIN assets a ON a.workspace_id = r.workspace_id
             AND a.id = COALESCE(($2::jsonb->>'source_asset_id'), ($2::jsonb->>'asset_id'))
-            AND a.status = 'ready'
+            AND a.kind = 'video' AND a.status = 'ready' AND a.content_type = 'video/mp4'
+            AND a.byte_size > 0 AND a.object_key LIKE ('private/' || r.workspace_id || '/%')
+            AND (NOT EXISTS (SELECT 1 FROM candidate_receipts cr WHERE cr.workspace_id = a.workspace_id AND cr.asset_id = a.id)
+              OR EXISTS (SELECT 1 FROM candidate_receipts cr WHERE cr.workspace_id = a.workspace_id AND cr.asset_id = a.id AND cr.revision_id = r.id
+                AND r.manifest #>> '{projection,selectedCandidateId}' = a.id))
           WHERE r.workspace_id = $1 AND r.id = $3
         `, [task.workspaceId, JSON.stringify(task.input ?? {}), task.revisionId]);
-        if (descriptor.rowCount === 1) {
+        if (descriptor.rowCount === 1 && descriptor.rows[0].source_asset_id !== null) {
           task.renderDescriptor = {
             revisionId: task.revisionId,
             manifest: descriptor.rows[0].manifest,
@@ -1009,6 +1050,8 @@ export class PostgresControlPlane {
             task.renderDescriptor.outputObjectKey = this.objectStore.key({ workspaceId: task.workspaceId, assetId: task.id, purpose: "render" });
             task.renderDescriptor.outputUploadUrl = this.objectStore.signUrl({ key: task.renderDescriptor.outputObjectKey, method: "PUT", contentType: "video/mp4", expiresInSeconds: 900, publicUrl: false });
           }
+        } else {
+          throw new ConflictError("render source asset is not verified", "INVALID_REQUEST");
         }
       }
       await this._record(client, { userId: worker }, task.workspaceId, "task.leased", "task", task.id, {
@@ -1069,7 +1112,18 @@ export class PostgresControlPlane {
         if (effect.kind === "candidate_asset") {
           const assetId = `asset_${this.idFactory()}`;
           const receiptId = `candidate_receipt_${this.idFactory()}`;
-          await client.query("INSERT INTO assets(id, workspace_id, project_id, kind, metadata, status) VALUES ($1,$2,$3,'video',$4::jsonb,'ready')", [assetId, workspace, task.projectId, JSON.stringify({ candidate: effect._candidate })]);
+          const candidateReceiptFacts = privateCandidateReceipt(safeResult.receipt, workspace);
+          if (this.objectStore) {
+            const head = await this.objectStore.head(candidateReceiptFacts.objectKey);
+            if (head.contentType !== candidateReceiptFacts.contentType || head.byteSize !== candidateReceiptFacts.byteSize) {
+              throw new ValidationError("candidate receipt object facts are invalid");
+            }
+            candidateReceiptFacts.etag = head.etag;
+          }
+          await client.query(`INSERT INTO assets(id, workspace_id, project_id, kind, object_key, metadata, status, content_type, byte_size, etag)
+            VALUES ($1,$2,$3,'video',$4,$5::jsonb,'ready',$6,$7,$8)`, [assetId, workspace, task.projectId,
+            candidateReceiptFacts.objectKey, JSON.stringify({ candidate: effect._candidate, media: candidateReceiptFacts.media }),
+            candidateReceiptFacts.contentType, candidateReceiptFacts.byteSize, candidateReceiptFacts.etag]);
           candidateReceipt = { receiptId, assetId, receipt: effect._receipt };
           effect = { kind: "candidate_asset", candidate_asset_id: assetId, receipt_id: receiptId, revision_id: revisionId, revision_version: project.rows[0].version, fencing_token: project.rows[0].version + 1, storyboard_task_id: task.input.storyboardTaskId, direction_index: task.input.directionIndex };
         }
@@ -1591,6 +1645,39 @@ function mediaProjection(controlPlane, asset) {
   };
 }
 
+function isPrivateObjectKey(value, workspaceId) {
+  return typeof value === "string" && value.startsWith(`private/${workspaceId}/`) && !value.includes("?") && !value.includes("://");
+}
+
+function privateCandidateReceipt(receipt, workspaceId) {
+  if (!isPlainObject(receipt)) throw new ValidationError("candidate receipt is invalid");
+  const objectKey = receipt.object_key ?? receipt.objectKey;
+  const contentType = receipt.mime_type ?? receipt.content_type ?? receipt.contentType;
+  const byteSize = receipt.byte_size ?? receipt.byteSize;
+  if (!isPrivateObjectKey(objectKey, workspaceId) || contentType !== "video/mp4" || !Number.isInteger(byteSize) || byteSize < 1 ||
+      typeof receipt.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(receipt.sha256) || receipt.access !== "private") {
+    throw new ValidationError("candidate receipt is invalid");
+  }
+  return {
+    objectKey,
+    contentType,
+    byteSize,
+    etag: typeof receipt.etag === "string" ? redactString(receipt.etag, 512) : null,
+    media: isPlainObject(receipt.media) ? receipt.media : {}
+  };
+}
+
+function storyboardDirection(effect, index) {
+  const direction = effect?.kind === "storyboard" && Array.isArray(effect.storyboard?.directions)
+    ? effect.storyboard.directions[index]
+    : null;
+  return isPlainObject(direction) ? {
+    label: typeof direction.label === "string" ? direction.label : "",
+    summary: typeof direction.summary === "string" ? direction.summary : "",
+    mood: typeof direction.mood === "string" ? direction.mood : ""
+  } : null;
+}
+
 function assetForApi(controlPlane, asset) {
   const result = {
     id: asset.id,
@@ -1861,7 +1948,7 @@ function generationSuccessEffect(task, result) {
 
 function generationRevisionManifest(task, effect) {
   if (effect.kind === "description_suggestion") return { description_suggestion: effect.suggestion };
-  if (effect.kind === "candidate_asset") return { projection: { scenes: [], candidates: [{ id: effect.candidate_asset_id, name: "candidate", summary: "", duration: "", mood: "" }] } };
+  if (effect.kind === "candidate_asset") return { projection: { scenes: [], candidates: [{ id: effect.candidate_asset_id, name: "candidate", summary: "", duration: "", mood: "" }], selectedCandidateId: effect.candidate_asset_id } };
   return { projection: { scenes: effect.storyboard.scenes.map((scene, index) => ({ id: `scene-${index + 1}`, purpose: scene.purpose, duration: `${scene.duration_seconds}s`, visual: scene.visual, narration: scene.narration })), candidates: effect.storyboard.directions.map((direction, index) => ({ id: `direction-${index + 1}`, name: direction.label, summary: direction.summary, duration: "", mood: direction.mood })) } };
 }
 

@@ -277,7 +277,7 @@ export class S3PrivateObjectStore {
     if (this.receipts?.recordReceipt && !resolvedJobId) throw new WorkerError("INVALID_REQUEST", "Private object receipt requires a job id");
     const prior = await this.getByIdempotencyKey({ workspaceId, idempotencyKey }); if (prior) { if (prior.sha256 !== digest) throw new WorkerError("OUTPUT_VALIDATION_FAILED", "Private object idempotency conflict"); return prior; }
     if (signal?.aborted) throw new WorkerError("PROVIDER_UNAVAILABLE", "Private object write was interrupted", { retryable: true, details: { stage: "object_store" } });
-    const key = `workspaces/${workspaceId}/provider-results/${createHash("sha256").update(String(idempotencyKey)).digest("hex")}`;
+    const key = `private/${workspaceId}/provider-results/${createHash("sha256").update(String(idempotencyKey)).digest("hex")}`;
     await this.client.putObject({ bucket: this.bucket, key, body: bytes, contentType, metadata: safeMetadata, acl: "private", signal });
     const receipt = { asset_id: `asset_${createHash("sha256").update(`${key}:${digest}`).digest("hex").slice(0, 24)}`, object_key: key, sha256: digest, mime_type: normalizeMime(contentType), byte_size: bytes.length, access: "private", metadata: safeMetadata };
     if (this.receipts?.recordReceipt) return this.receipts.recordReceipt({ workspaceId, idempotencyKey, jobId: resolvedJobId, receipt });

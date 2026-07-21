@@ -285,3 +285,35 @@ test("project generation fences brief updates and queues only current workspace 
   assert.equal(controlPlane.listGenerationCapabilities(owner, workspace.id).some((entry) => entry.provider === "deepseek"), true);
   assert.throws(() => controlPlane.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "description_suggestion", revisionId: updated.currentRevision.revisionId, revisionVersion: 2, fencingToken: 3, provider: { provider: "unknown", model: "unknown-v1" }, idempotencyKey: "generation-unsupported-001" }), ConflictError);
 });
+
+test("candidate images, private receipts, and render sources are fenced to the current revision", () => {
+  const { cp, owner, workspace } = setup();
+  const project = cp.createProject(owner, { workspaceId: workspace.id, name: "Candidate" });
+  const initial = cp.createRevision(owner, { workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "candidate-initial" });
+  cp.addWorkspaceMember(owner, { workspaceId: workspace.id, userId: "generation-worker", role: "worker" });
+  const image = cp.createAsset(owner, { workspaceId: workspace.id, projectId: project.id, kind: "image", objectKey: `private/${workspace.id}/source/image`, uploadIntent: { contentType: "image/png", byteSize: 100 }, metadata: {}, idempotencyKey: "candidate-image" });
+  cp.completeAssetUpload(owner, workspace.id, image.id, { contentType: "image/png", byteSize: 100, idempotencyKey: "candidate-image-complete" });
+  const current = cp.getProject(owner, project.id).currentRevision;
+  const storyboard = cp.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "storyboard_generation", revisionId: initial.id, revisionVersion: current.revisionVersion, fencingToken: current.fencingToken, provider: { provider: "deepseek", model: "deepseek-v4-flash" }, idempotencyKey: "candidate-storyboard" });
+  const storyboardLease = cp.claimTask({ workspaceId: workspace.id, workerId: "generation-worker" });
+  cp.completeTaskLease({ workspaceId: workspace.id, taskId: storyboard.id, workerId: "generation-worker", leaseToken: storyboardLease.leaseToken, state: "succeeded", result: {
+    scenes: Array.from({ length: 4 }, () => ({ purpose: "purpose", duration_seconds: 5, visual: "visual", narration: "narration" })),
+    directions: Array.from({ length: 3 }, () => ({ label: "direction", summary: "summary", mood: "calm" }))
+  } });
+  const fenced = cp.getProject(owner, project.id).currentRevision;
+  const candidate = cp.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "candidate_generation", revisionId: fenced.revisionId, revisionVersion: fenced.revisionVersion, fencingToken: fenced.fencingToken, provider: { provider: "agnes", model: "agnes-video-v2.0" }, storyboardTaskId: storyboard.id, directionIndex: 0, imageAssetId: image.id, idempotencyKey: "candidate-video" });
+  assert.equal(cp.tasks.get(candidate.id).input.imageAssetId, image.id);
+  const lease = cp.claimTask({ workspaceId: workspace.id, workerId: "generation-worker" });
+  const result = { candidate: { name: "Candidate", summary: "Synthetic", duration: "5s", mood: "calm" }, receipt: { object_key: `private/${workspace.id}/provider-result/video.mp4`, sha256: "b".repeat(64), mime_type: "video/mp4", byte_size: 2048, access: "private" } };
+  const completed = cp.completeTaskLease({ workspaceId: workspace.id, taskId: candidate.id, workerId: "generation-worker", leaseToken: lease.leaseToken, state: "succeeded", result });
+  const candidateAssetId = completed.effect.candidate_asset_id;
+  const candidateRevisionId = completed.effect.revision_id;
+  assert.equal(cp.candidateReceipts[0].revisionId, candidateRevisionId);
+  assert.equal(cp.revisions.get(candidateRevisionId).projection.selectedCandidateId, candidateAssetId);
+  const render = cp.createTask(owner, { workspaceId: workspace.id, projectId: project.id, revisionId: candidateRevisionId, type: "render", input: { source_asset_id: candidateAssetId, profile: "vertical" }, idempotencyKey: "candidate-render" });
+  assert.equal(render.status, "queued");
+  const next = cp.createRevision(owner, { workspaceId: workspace.id, projectId: project.id, manifest: {}, idempotencyKey: "candidate-next" });
+  assert.equal(cp.getTask(owner, render.id).status, "expired");
+  assert.throws(() => cp.createTask(owner, { workspaceId: workspace.id, projectId: project.id, revisionId: next.id, type: "render", input: { source_asset_id: candidateAssetId, profile: "vertical" }, idempotencyKey: "candidate-stale-source" }), ConflictError);
+  assert.throws(() => cp.createGenerationTask(owner, { workspaceId: workspace.id, projectId: project.id, operation: "candidate_generation", revisionId: next.id, revisionVersion: cp.getProject(owner, project.id).currentRevision.revisionVersion, fencingToken: cp.getProject(owner, project.id).currentRevision.fencingToken, provider: { provider: "agnes", model: "agnes-video-v2.0" }, storyboardTaskId: storyboard.id, directionIndex: 0, imageAssetId: candidateAssetId, idempotencyKey: "candidate-video-input" }), ValidationError);
+});

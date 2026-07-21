@@ -23,7 +23,7 @@ test("S3-compatible private object write returns a deterministic private receipt
     metadata: { validation: "ffprobe+decode", probe: { width: 360, height: 640 } }
   });
   assert.equal(receipt.access, "private");
-  assert.match(receipt.object_key, /^workspaces\/nxt017-s3-workspace\/provider-results\/[a-f0-9]{64}$/);
+  assert.match(receipt.object_key, /^private\/nxt017-s3-workspace\/provider-results\/[a-f0-9]{64}$/);
   assert.equal(receipt.mime_type, "video/mp4");
   assert.equal(receipt.byte_size, 27);
   const anonymous = await fetch(`${endpoint}/${bucket}/${receipt.object_key}`, { redirect: "error" });
