@@ -1,0 +1,35 @@
+# Explicit opt-in only. Do not combine this override with the synthetic profile.
+services:
+  egress-proxy:
+    profiles: ["gateway", "application", "real-provider"]
+    command: ["--host", "0.0.0.0", "--port", "3128", "--allow-hosts", "api.deepseek.com,apihub.agnes-ai.com,${AGNES_RESULT_ALLOWED_HOSTS:?AGNES_RESULT_ALLOWED_HOSTS is required}"]
+    networks: !override
+      - gateway-upstream
+      - egress-control
+      - egress-uplink
+
+  gateway-adapter:
+    environment:
+      AUTOCUT_COPY_SECRET_FILE_VARS: WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE,DEEPSEEK_API_KEY_FILE
+      AGNES_VIDEO_API_KEY_FILE: /run/secrets/agnes_video_api_key
+      DEEPSEEK_API_KEY_FILE: /run/secrets/deepseek_api_key
+      AGNES_VIDEO_BASE_URL: https://apihub.agnes-ai.com
+      SSL_CERT_FILE: ""
+    secrets: !override
+      - worker_gateway_token
+      - new_api_gateway_token
+      - agnes_video_api_key
+      - deepseek_api_key
+
+  media-worker:
+    environment:
+      NODE_EXTRA_CA_CERTS: ""
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
+      no_proxy: 127.0.0.1,localhost,postgres,redis,minio,gateway-adapter
+    extra_hosts: !reset []
+
+secrets:
+  agnes_video_api_key:
+    file: ${REAL_PROVIDER_SECRETS_DIR:?REAL_PROVIDER_SECRETS_DIR is required}/agnes_video_api_key
+  deepseek_api_key:
+    file: ${REAL_PROVIDER_SECRETS_DIR:?REAL_PROVIDER_SECRETS_DIR is required}/deepseek_api_key

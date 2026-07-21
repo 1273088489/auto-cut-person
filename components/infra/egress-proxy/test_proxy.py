@@ -51,6 +51,11 @@ class ProxyPolicyTests(unittest.TestCase):
             with self.subTest(authority=authority), self.assertRaises(PolicyDenied):
                 parse_authority(authority)
 
+    def test_allowlist_rejects_unreviewed_public_hosts(self):
+        request = b"CONNECT unreviewed.example:443 HTTP/1.1\r\nHost: unreviewed.example:443\r\n\r\n"
+        with self.assertRaisesRegex(PolicyDenied, "host_not_allowed"):
+            evaluate_connect_request(request, public_answer, {"approved.example"})
+
     def test_mixed_dns_answer_fails_closed(self):
         def mixed(_host, port, type=socket.SOCK_STREAM):
             return [

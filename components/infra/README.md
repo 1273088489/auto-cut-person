@@ -103,6 +103,45 @@ the runtime default. Keep `/readyz` as the readiness contract: do not replace
 it with a liveness probe. Web's browser token is synthetic local state and must
 never be replaced with a real token or copied to a production deployment.
 
+## Opt-in real Provider profile
+
+NXT-020 adds a separate override; the default and `synthetic` profiles never
+mount a real Provider key. It is configuration-only and does not make a
+Provider request. Prepare the operator-owned directory without generating,
+reading, or replacing keys:
+
+```sh
+./scripts/bootstrap-real-provider.sh
+```
+
+Write the two keys as mode-0600 files at the reported default location (or an
+operator-selected `REAL_PROVIDER_SECRETS_DIR`): `deepseek_api_key` and
+`agnes_video_api_key`. Set `AGNES_RESULT_ALLOWED_HOSTS` to the reviewed,
+comma-separated public hostnames that can serve Agnes result media. This is the
+downloader seam: a result URL is still subject to Worker URL/DNS/redirect
+validation, and the egress proxy permits only these hosts plus the two API
+hosts. Do not include wildcard, private, local, or unreviewed hosts.
+
+After the files are written, this command verifies only their existence and
+mode. It never reads or prints key content:
+
+```sh
+./scripts/check-real-provider-secrets.sh
+```
+
+```sh
+REAL_PROVIDER_SECRETS_DIR="$PWD/.runtime/real-provider-secrets" \
+AGNES_RESULT_ALLOWED_HOSTS=media.agnes-ai.com \
+docker compose --env-file .env -f compose.yaml -f compose.real-provider.yaml \
+  --profile gateway --profile application --profile real-provider config --quiet
+```
+
+The override fixes DeepSeek at `https://api.deepseek.com` through the Gateway
+channel and Agnes at `https://apihub.agnes-ai.com` without adding `/v1` to the
+base URL. It removes synthetic DNS and CA wiring, keeps all published ports on
+loopback, and mounts the two real keys only in `gateway-adapter`. Do not combine
+`real-provider` with `synthetic`. NXT-021 owns any paid, real generation smoke.
+
 After a registered local New API relay token is installed, the isolated
 `synthetic` profile proves the complete generation path without a real Provider:
 

@@ -216,7 +216,7 @@ services:
       context: ./egress-proxy
       dockerfile: Dockerfile
     image: ${EGRESS_PROXY_IMAGE:-auto-cut/egress-proxy:local}
-    command: ["--host", "0.0.0.0", "--port", "3128"]
+    command: ["--host", "0.0.0.0", "--port", "3128", "--allow-hosts", "provider.invalid"]
     read_only: true
     tmpfs:
       - /tmp:size=1m,mode=0700,uid=65532,gid=65532
@@ -297,10 +297,11 @@ services:
       GATEWAY_PORT: 8080
       GATEWAY_STATE_DB: /var/lib/auto-cut-gateway/runtime.sqlite3
       GATEWAY_UPSTREAM_TIMEOUT_SECONDS: ${GATEWAY_UPSTREAM_TIMEOUT_SECONDS:-15}
-      AUTOCUT_COPY_SECRET_FILE_VARS: WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE
+      AUTOCUT_COPY_SECRET_FILE_VARS: WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE,DEEPSEEK_API_KEY_FILE
       WORKER_GATEWAY_TOKEN_FILE: /run/secrets/worker_gateway_token
       NEW_API_GATEWAY_TOKEN_FILE: /run/secrets/new_api_gateway_token
-      AGNES_VIDEO_API_KEY_FILE: /run/secrets/agnes_video_api_key
+      AGNES_VIDEO_API_KEY_FILE: /run/secrets/synthetic_provider_token
+      DEEPSEEK_API_KEY_FILE: /run/secrets/synthetic_deepseek_api_key
       NEW_API_UPSTREAM_BASE_URL: http://new-api:3000
       AGNES_VIDEO_BASE_URL: ${AGNES_VIDEO_BASE_URL:-https://provider.invalid}
       SSL_CERT_FILE: /run/secrets/synthetic_provider_ca
@@ -311,7 +312,8 @@ services:
     secrets:
       - worker_gateway_token
       - new_api_gateway_token
-      - agnes_video_api_key
+      - synthetic_provider_token
+      - synthetic_deepseek_api_key
       - synthetic_provider_ca
     volumes:
       - gateway-adapter-state:/var/lib/auto-cut-gateway
@@ -516,13 +518,13 @@ services:
       SYNTHETIC_PROVIDER_RESULT_ORIGIN: https://provider.invalid
       SYNTHETIC_PROVIDER_CERT_FILE: /run/secrets/synthetic_provider_cert
       SYNTHETIC_PROVIDER_KEY_FILE: /run/secrets/synthetic_provider_key
-      SYNTHETIC_PROVIDER_TOKEN_FILE: /run/secrets/agnes_video_api_key
+      SYNTHETIC_PROVIDER_TOKEN_FILE: /run/secrets/synthetic_provider_token
       NODE_EXTRA_CA_CERTS: /run/secrets/synthetic_provider_ca
     secrets:
       - synthetic_provider_ca
       - synthetic_provider_cert
       - synthetic_provider_key
-      - agnes_video_api_key
+      - synthetic_provider_token
     read_only: true
     tmpfs:
       - /tmp:size=8m,mode=0700,uid=${LOCAL_UID:-1000},gid=${LOCAL_GID:-1000}
@@ -646,8 +648,10 @@ secrets:
     file: ${SECRETS_DIR:-.runtime/secrets}/agnes_webhook_secret
   new_api_gateway_token:
     file: ${SECRETS_DIR:-.runtime/secrets}/new_api_gateway_token
-  agnes_video_api_key:
-    file: ${SECRETS_DIR:-.runtime/secrets}/agnes_video_api_key
+  synthetic_deepseek_api_key:
+    file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_deepseek_api_key
+  synthetic_provider_token:
+    file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_token
   synthetic_provider_ca:
     file: ${SECRETS_DIR:-.runtime/secrets}/synthetic_provider_ca.pem
   synthetic_provider_cert:

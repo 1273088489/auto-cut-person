@@ -19,11 +19,15 @@ npm run test:web
 ```
 
 `test:smoke` is a policy gate and is skipped unless
-`E2E_REAL_PROVIDER=1`, `E2E_REAL_PROVIDER_BUDGET=1`, `MAX_REQUESTS=1`, bounded
-cost and timeout values, a reviewed HTTPS base URL, and an injected key are
-present. Even when enabled, the current test deliberately makes no network
-request; a future smoke implementation must redact keys and full provider/media
-responses.
+`E2E_REAL_PROVIDER=1`, `E2E_REAL_PROVIDER_BUDGET=1`,
+`E2E_REAL_PROVIDER_MAX_REQUESTS=3`, bounded
+`E2E_REAL_PROVIDER_MAX_COST_MICROS` and `E2E_REAL_PROVIDER_TIMEOUT_MS` values,
+`E2E_REAL_PROVIDER_BASE_URL`, `E2E_REAL_PROVIDER_KEY`, and a non-root absolute
+`E2E_REAL_PROVIDER_ARTIFACT_DIR` are present. The request bound reserves two
+DeepSeek completions and one Agnes creation; the timeout must not exceed the
+90-minute Agnes polling limit. Even when enabled, the current test deliberately
+makes no network request; a future smoke implementation must redact keys and
+full provider/media responses.
 
 Renderer media checks invoke the existing `verify:toolchain` script. A missing
 pinned FFmpeg installation is reported as a locatable skip; it is never treated

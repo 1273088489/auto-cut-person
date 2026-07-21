@@ -31,6 +31,7 @@ class HandlerServer:
     def __init__(self, connector, audit):
         self.connector = connector
         self.audit = audit
+        self.allowed_hosts = frozenset({MOCK_HOST})
         self.resolver = lambda _host, port, type=socket.SOCK_STREAM: [
             (socket.AF_INET, type, socket.IPPROTO_TCP, "", (PUBLIC_FIXTURE_ADDRESS, port))
         ]

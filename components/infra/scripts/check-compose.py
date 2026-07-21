@@ -8,9 +8,11 @@ def fail(message):
     raise SystemExit(f"Compose policy check failed: {message}")
 
 
-manual_mode = sys.argv[1:] == ["--manual"]
-if sys.argv[1:] not in ([], ["--manual"]):
-    fail("usage: check-compose.py [--manual]")
+arguments = set(sys.argv[1:])
+if arguments - {"--manual", "--real-provider"}:
+    fail("usage: check-compose.py [--manual] [--real-provider]")
+manual_mode = "--manual" in arguments
+real_provider_mode = "--real-provider" in arguments
 
 document = json.load(sys.stdin)
 services = document.get("services", {})
@@ -21,11 +23,16 @@ required_services = {
     "new-api", "gateway-adapter", "control-plane", "media-worker", "renderer", "web",
     "synthetic-provider"
 }
+if real_provider_mode:
+    required_services.remove("synthetic-provider")
 missing_services = sorted(required_services - set(services))
 if missing_services:
     fail(f"required full-stack services are missing: {missing_services}")
 
-for name in ("app-internal", "gateway-internal", "gateway-upstream", "gateway-access", "egress-control", "synthetic-provider-net"):
+internal_networks = ["app-internal", "gateway-internal", "gateway-upstream", "gateway-access", "egress-control"]
+if not real_provider_mode:
+    internal_networks.append("synthetic-provider-net")
+for name in internal_networks:
     if not networks.get(name, {}).get("internal"):
         fail(f"{name} must remain internal")
 if networks.get("egress-uplink", {}).get("internal"):
@@ -94,7 +101,10 @@ for name, service in services.items():
 proxy = services.get("egress-proxy", {})
 if not proxy.get("read_only") or "ALL" not in proxy.get("cap_drop", []):
     fail("egress-proxy must be read-only with all capabilities dropped")
-if set(proxy.get("networks", {})) != {"gateway-upstream", "egress-control", "synthetic-provider-net", "egress-uplink"}:
+proxy_networks = {"gateway-upstream", "egress-control", "egress-uplink"}
+if not real_provider_mode:
+    proxy_networks.add("synthetic-provider-net")
+if set(proxy.get("networks", {})) != proxy_networks:
     fail("egress-proxy network membership drifted")
 
 expected_memberships = {
@@ -108,27 +118,31 @@ for name, expected in expected_memberships.items():
         fail(f"{name} network membership drifted: {sorted(actual)}")
 
 synthetic = services.get("synthetic-provider", {})
-if set(synthetic.get("networks", {})) != {"synthetic-provider-net"}:
-    fail("synthetic-provider must remain isolated on its internal network")
-if not synthetic.get("read_only") or "ALL" not in synthetic.get("cap_drop", []):
-    fail("synthetic-provider must be read-only with all capabilities dropped")
-if synthetic.get("ports"):
-    fail("synthetic-provider must not publish a host port")
-synthetic_ip = synthetic.get("networks", {}).get("synthetic-provider-net", {}).get("ipv4_address")
-try:
-    parsed_synthetic_ip = ipaddress.ip_address(synthetic_ip)
-except ValueError:
-    fail("synthetic-provider test address is invalid")
-if parsed_synthetic_ip.is_private or parsed_synthetic_ip.is_loopback or parsed_synthetic_ip.is_reserved:
-    fail("synthetic-provider test address must remain outside private and special-use ranges")
-if services.get("media-worker", {}).get("extra_hosts") != [f"provider.invalid={synthetic_ip}"]:
-    fail("media-worker synthetic DNS preflight mapping drifted")
-subnet = networks.get("synthetic-provider-net", {}).get("ipam", {}).get("config", [{}])[0].get("subnet")
-try:
-    if parsed_synthetic_ip not in ipaddress.ip_network(subnet, strict=False):
-        fail("synthetic-provider address is outside its isolated subnet")
-except ValueError:
-    fail("synthetic-provider subnet is invalid")
+if real_provider_mode:
+    if synthetic:
+        fail("real-provider profile must not start synthetic-provider")
+else:
+    if set(synthetic.get("networks", {})) != {"synthetic-provider-net"}:
+        fail("synthetic-provider must remain isolated on its internal network")
+    if not synthetic.get("read_only") or "ALL" not in synthetic.get("cap_drop", []):
+        fail("synthetic-provider must be read-only with all capabilities dropped")
+    if synthetic.get("ports"):
+        fail("synthetic-provider must not publish a host port")
+    synthetic_ip = synthetic.get("networks", {}).get("synthetic-provider-net", {}).get("ipv4_address")
+    try:
+        parsed_synthetic_ip = ipaddress.ip_address(synthetic_ip)
+    except ValueError:
+        fail("synthetic-provider test address is invalid")
+    if parsed_synthetic_ip.is_private or parsed_synthetic_ip.is_loopback or parsed_synthetic_ip.is_reserved:
+        fail("synthetic-provider test address must remain outside private and special-use ranges")
+    if services.get("media-worker", {}).get("extra_hosts") != [f"provider.invalid={synthetic_ip}"]:
+        fail("media-worker synthetic DNS preflight mapping drifted")
+    subnet = networks.get("synthetic-provider-net", {}).get("ipam", {}).get("config", [{}])[0].get("subnet")
+    try:
+        if parsed_synthetic_ip not in ipaddress.ip_network(subnet, strict=False):
+            fail("synthetic-provider address is outside its isolated subnet")
+    except ValueError:
+        fail("synthetic-provider subnet is invalid")
 
 database_aliases = services.get("new-api-postgres", {}).get("networks", {}).get("gateway-internal", {}).get("aliases", [])
 if "new-api-db" not in database_aliases:
@@ -146,7 +160,7 @@ for name in ("new-api", "gateway-adapter"):
         fail(f"{name} must wait for egress-proxy health")
 
 gateway = services.get("gateway-adapter", {})
-expected_copy_vars = "WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE"
+expected_copy_vars = "WORKER_GATEWAY_TOKEN_FILE,NEW_API_GATEWAY_TOKEN_FILE,AGNES_VIDEO_API_KEY_FILE,DEEPSEEK_API_KEY_FILE"
 if gateway.get("environment", {}).get("AUTOCUT_COPY_SECRET_FILE_VARS") != expected_copy_vars:
     fail("gateway-adapter secret-copy allowlist drifted")
 if set(gateway.get("cap_add", [])) != {"CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"}:
@@ -171,5 +185,21 @@ if "NODE_USE_ENV_PROXY" in worker_environment:
 worker_build_contexts = services.get("media-worker", {}).get("build", {}).get("additional_contexts", {})
 if worker_build_contexts.get("renderer_toolchain") != "service:renderer":
     fail("media-worker build must depend on the Compose renderer service toolchain")
+
+if real_provider_mode:
+    real_secrets = {"agnes_video_api_key", "deepseek_api_key"}
+    gateway_secrets = {item if isinstance(item, str) else item.get("source") for item in gateway.get("secrets", [])}
+    if gateway_secrets != {"worker_gateway_token", "new_api_gateway_token", *real_secrets}:
+        fail("real gateway-adapter must mount only its two real Provider keys and internal tokens")
+    gateway_environment = gateway.get("environment", {})
+    if gateway_environment.get("AGNES_VIDEO_BASE_URL") != "https://apihub.agnes-ai.com":
+        fail("real Agnes base URL must not include /v1")
+    command = services.get("egress-proxy", {}).get("command", [])
+    command_text = " ".join(str(item) for item in command)
+    for host in ("api.deepseek.com", "apihub.agnes-ai.com"):
+        if host not in command_text:
+            fail(f"real egress allowlist is missing {host}")
+    if services.get("media-worker", {}).get("extra_hosts"):
+        fail("real media-worker must not retain synthetic DNS mapping")
 
 print("Compose network and exposure policy passed.")
